@@ -43,15 +43,13 @@ module Research
       end.merge('id' => id, 'type' => type)
     end
 
-    dir = Layout.dossier_dir(root, type, result['id'])
-    entry = Layout.doc_path(dir)
     {
       'id' => result['id'],
       'type' => result['type'],
       'revision' => result['revision'],
       'changed' => result['changed'],
       'entry_document' => Tasks.public_document_name(Layout::DOC),
-      'link' => "[#{result['id']}](#{entry})"
+      'link' => Tasks.dossier_link(root, type, result['id'])
     }
   end
 

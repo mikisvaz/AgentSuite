@@ -13,12 +13,46 @@ class TestEpistemicWorkflow < Test::Unit::TestCase
     result
   end
 
+  def test_guarded_replacements_and_line_window_round_trip
+    id = dispatch(:dossier_create, type: 'claim', title: 'Tokens', content: "aaa\r\nx x\r\ntail")['id']
+    args = { id: id, expected_revision: 1, mode: 'replace_text', replacement: 'z' }
+    [{ old_text: 'aa', expected_matches: 2 }, { old_text: 'x' },
+     { old_text: 'x', expected_matches: 0 }, { old_text: 'x', new_text: 'y' }].each do |bad|
+      assert_raise(ParameterException) { dispatch(:dossier_update, **args.merge(bad)) }
+    end
+    dispatch(:dossier_update, **args.merge(old_text: 'x', expected_matches: 2))
+    page = dispatch(:dossier_read, id: id, start_line: 2, max_lines: 1)
+    assert_equal 3, page['end_line_exclusive']
+    args = { id: id, expected_revision: page['revision'], mode: 'replace_lines', new_text: 'done',
+             start_line: page['start_line'], end_line: page['end_line_exclusive'] }
+    assert_raise(ParameterException) { dispatch(:dossier_update, **args.merge(anchor: 'z  z')) }
+    dispatch(:dossier_update, **args.merge(anchor: 'z z'))
+    assert_equal "aaa\r\ndone\r\ntail", dispatch(:dossier_read, id: id)['content']
+  end
+
+  def test_default_attach_receipt_cites_the_pinned_object_from_the_dossier
+    q = dispatch(:dossier_create, type: 'question', title: 'Q')['id']
+    path = File.join(@project, 'table.tsv')
+    File.write(path, "value\n")
+    receipt = dispatch(:evidence_attach, id: q, expected_revision: 1,
+                       items: [{ source: path, slot: 'tables' }].to_json)['items'].first
+    refute receipt.key?('source')
+    full = dispatch(:evidence_read, **receipt.fetch('evidence_read'))
+    assert_equal full.fetch('readme_link'), receipt.fetch('readme_link')
+    target = receipt['readme_link'][/\]\(([^)]+)\)\z/, 1]
+    assert_equal full['retained_location'], File.expand_path(target, File.join(@project, 'research/questions', q))
+    claim = dispatch(:dossier_create, type: 'claim', title: 'Finding', content: receipt['readme_link'])
+    checked = dispatch(:dossier_check, id: claim.fetch('id'))['dossiers'].first
+    assert_equal 1, checked['links']['checked']
+    assert_equal 'ok', checked['status']
+  end
+
   def test_documentary_and_scientific_changes
     q = dispatch(:dossier_create, type: 'question', title: 'How broad is the response?')['id']
     assert_equal "# How broad is the response?\n", dispatch(:dossier_read, id: q)['content']
     c = dispatch(:dossier_create, type: 'claim', title: 'Panel response')['id']
     source = File.join(File.dirname(@project), 'sources/table.tsv')
-    receipt = dispatch(:evidence_attach, id: q, expected_revision: 1,
+    receipt = dispatch(:evidence_attach, compact: false, id: q, expected_revision: 1,
                        items: [{ source: source, slot: 'tables' }].to_json)['items'].first
     rd = dispatch(:evidence_read, id: q, digest: receipt['digest_prefix'], revision: 2)
     %w[evidence_read evidence_digest project_locator retained_kind retained_digest].each do |field|
@@ -116,7 +150,7 @@ class TestEpistemicWorkflow < Test::Unit::TestCase
   def test_reference_pointer_and_observed_bytes_have_distinct_identities
     id = dispatch(:dossier_create, type: 'question', title: 'Reference')['id']
     source = File.join(File.dirname(@project), 'sources/table.tsv')
-    item = dispatch(:evidence_attach, id: id, expected_revision: 1, change_kind: 'documentary',
+    item = dispatch(:evidence_attach, compact: false, id: id, expected_revision: 1, change_kind: 'documentary',
                     items: [{ source: source, slot: 'tables', mode: 'reference' }].to_json)['items'].first
     read = dispatch(:evidence_read, id: id, digest: item.fetch('evidence_digest'))
     assert_equal 'reference_pointer', read['retained_kind']

@@ -1,10 +1,25 @@
 # Testing Research
 
-Eleven test suites under `test/`, all run in fresh processes, all expected
-green (logs under `tmp/`):
+The test environment uses Ruby 3.3.7 with shared-library support, OpenSSL,
+Psych (libyaml) and a C/C++ compiler for native extensions. With this Ruby
+on PATH, install the runtime gems and run each test file in a fresh process
+from the Research directory.
+
+```sh
+gem install scout-gear -v 10.13.2 --no-document
+gem install scout-ai -v 2.2.0 --no-document
+for suite in test/Research/*/test_*.rb; do
+  ruby -Itest "$suite" || exit 1
+done
+```
+
+The legacy compatibility test uses the optional historical checkout under
+`tmp/bout_a/backup_before_step2` and reports an omission when it is absent.
 
 | Suite | Covers |
 |---|---|
+| `tasks/test_natural_section_editing.rb` | Markdown subtree edits and heading boundaries |
+| `tasks/test_no_revision_synchronization.rb` | revision-independent links and reviewed premises |
 | `tasks/test_epistemic_workflow.rb` | section boundaries, prefix collisions, copy/reference receipts, reviewed premises and scientific revision |
 | `line_edit/test_line_edit.rb` | pure one-based half-open line editor |
 | `store/test_ids.rb` | ID allocation, cwd-based root resolution |

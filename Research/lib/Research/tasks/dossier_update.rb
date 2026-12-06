@@ -19,8 +19,16 @@
 #                     to "absent", which would make deletion unreachable
 #                     through that surface).
 #
-# add_section appends an ATX section under a selected parent or at the root.
-# replace_section replaces direct prose while preserving child sections.
+# add_section inserts a Markdown section block (heading, body and any
+# descendants — sibling sections allowed) under a selected parent or at
+# the root; the first heading must be one level below the parent.
+# replace_section accepts content without headings (replaces the
+# section's direct body, preserving the heading and child sections —
+# this round-trips dossier_read body_only: true) or content beginning
+# with a heading at the section's own level (replaces the whole
+# section, heading and descendants included).
+# append adds unrestricted Markdown at the end of the document — no
+# heading structure required; the ordinary way to record new findings.
 #
 # Parameter contract (ONE pass, BEFORE the store transaction opens):
 # each mode's required and forbidden inputs are validated together and
@@ -57,7 +65,7 @@ module Research
   # replacement: model tool layers commonly coerce '' to "absent"
   # (scout-ai rejects empty-string parameters before the task runs),
   # which would make deletion unreachable through that surface.
-  UPDATE_MODES = %w[create_document replace_document replace_lines delete_lines replace_text add_section replace_section].freeze
+  UPDATE_MODES = %w[create_document replace_document replace_lines delete_lines replace_text append add_section replace_section].freeze
 
   # Per-mode parameter contract, validated in one pass before the store
   # transaction opens (see header). Only nil counts as absent: an empty
@@ -70,6 +78,10 @@ module Research
   # addressed, deletions included: the text about to be removed is
   # exactly as worth anchoring as the text about to be rewritten.
   UPDATE_INPUT_CONTRACT = {
+    'append' => {
+      'required' => %w[],
+      'forbidden' => %w[replacement anchor start_line end_line section]
+    },
     'add_section' => { 'required' => %w[content], 'forbidden' => %w[replacement anchor start_line end_line] },
     'replace_section' => { 'required' => %w[section], 'forbidden' => %w[replacement anchor start_line end_line] },
     'create_document' => {
@@ -107,26 +119,44 @@ module Research
 
   input :id, :string, 'Dossier id, e.g. Q-001'
   input :expected_revision, :integer, 'Revision the caller read; rejects concurrent edits (optimistic concurrency)'
-  input :mode, :select, 'Update mode: create_document, replace_document, replace_lines, delete_lines, replace_text, add_section or replace_section', nil, select_options: UPDATE_MODES
+  input :mode, :select, 'Update mode: create_document, replace_document, replace_lines, delete_lines, replace_text, append (unrestricted Markdown at end of document), add_section (a section block under a parent) or replace_section (heading-free body, or a complete section including its heading)', nil, select_options: UPDATE_MODES
   input :document, :string, "Target authored document: 'README.md' (default) or 'supplements/<name>'", 'README.md', nofile: true
-  input :content, :text, 'Document modes take full text. add_section takes the new heading and body. replace_section takes only the direct body returned by dossier_read(body_only: true).', nil, nofile: true
+  input :content, :text, 'Document modes take full text. append takes unrestricted Markdown. add_section takes a section block: heading first (one level below the parent), sibling sections and descendants allowed. replace_section takes heading-free direct body (as returned by dossier_read body_only: true) or a complete section beginning with a heading at the section own level.', nil, nofile: true
   input :replacement, :text, 'Replacement text for the one-based half-open span [start_line, end_line)', nil, nofile: true
   input :start_line, :integer, 'First line of the edited span (one-based)'
   input :end_line, :integer, 'End of the edited span (exclusive); required for replace_lines and delete_lines — to edit through end of document pass total_lines + 1 from the read'
-  input :anchor, :text, 'Optional content anchor: the exact text currently occupying [start_line, end_line); a mismatch rejects the edit before anything is staged, guarding against stale line numbers. Verifies the CURRENT TEXT of the stated span only — identical text at another position also matches, and an empty span anchors against "" (no position protection for insertions)', nil, nofile: true
+  input :anchor, :text, 'Optional content anchor: the text currently occupying [start_line, end_line), optionally omitting the final LF or CRLF; a mismatch rejects the edit before anything is staged, guarding against stale line numbers. Verifies the CURRENT TEXT of the stated span only — identical text at another position also matches, and an empty span anchors against "" (no position protection for insertions)', nil, nofile: true
   input :change_note, :string, 'Human-readable note recorded with the new revision'
   input :old_text, :text, 'Exact nonempty text to find once for replace_text', nil, nofile: true
-  input :new_text, :text, 'Literal replacement for replace_text', nil, nofile: true
+  input :new_text, :text, 'Literal replacement for replace_text (alias: replacement); also accepted by replace_lines', nil, nofile: true
   input :change_kind, :select, 'Scientific or documentary change; omitted changes remain unclassified', nil, select_options: %w[scientific documentary]
-  input :section, :string, 'Revision-local outline selector. Parent for add_section, target for replace_section', nil, nofile: true
+  input :section, :string, 'Revision-local outline selector. Parent for add_section, target section for replace_section; not used by append', nil, nofile: true
+  input :expected_matches, :integer, 'Exact number of non-overlapping literal matches to replace together (replace_text only, default 1)'
   desc 'add_section and replace_section take content. replace_text takes old_text and new_text. replace_lines takes start_line, exclusive end_line, replacement and optional anchor. Apply revisioned edits to authored documents: create, replace or line-span edit. Optimistic concurrency on expected_revision; optional anchor verifies the addressed span first; no-op edits create no revision.'
-  task :dossier_update do |id, expected_revision, mode, document, content, replacement, start_line, end_line, anchor, change_note, old_text, new_text, change_kind, section|
+  task :dossier_update do |id, expected_revision, mode, document, content, replacement, start_line, end_line, anchor, change_note, old_text, new_text, change_kind, section, expected_matches|
     root = Tasks.store_root
     type, id = Tasks.parse_id!(id)
     name = Tasks.store_document_name!(document)
 
     expected = Tasks.int!(expected_revision, 'expected_revision')
     mode = Research.validate_update_mode!(mode)
+    if %w[replace_text replace_lines].include?(mode)
+      if replacement && new_text && replacement != new_text
+        raise ParameterException, 'replacement and new_text disagree; supply one replacement value'
+      end
+      if mode == 'replace_text'
+        new_text ||= replacement
+        replacement = nil
+      else
+        replacement ||= new_text
+        new_text = nil
+      end
+    end
+    unless expected_matches.nil?
+      raise ParameterException, 'expected_matches is only valid for replace_text' unless mode == 'replace_text'
+      expected_matches = Tasks.int!(expected_matches, 'expected_matches')
+      raise ParameterException, 'expected_matches must be positive' unless expected_matches.positive?
+    end
     Research.validate_update_inputs!(mode, 'content' => content,
                                      'replacement' => replacement,
                                      'anchor' => anchor,
@@ -142,7 +172,7 @@ module Research
         ctx.change_note = change_note
         ctx.change_kind = Tasks.change_kind!(change_kind)
         Research.apply_update(ctx, id, name, mode, content, replacement,
-                              anchor, start_line, end_line, old_text, new_text, section)
+                              anchor, start_line, end_line, old_text, new_text, section, expected_matches || 1)
       end
     end
 
@@ -150,6 +180,7 @@ module Research
       'id' => id,
       'type' => type,
       'document' => Tasks.public_document_name(name),
+      'link' => Tasks.dossier_link(root, type, id),
       'mode' => mode,
       'changed' => result['changed'],
       'revision' => result['revision'],
@@ -207,8 +238,11 @@ module Research
     raise ParameterException, message
   end
 
-  def Research.apply_update(ctx, id, name, mode, content, replacement, anchor, start_line, end_line, old_text, new_text, section)
+  def Research.apply_update(ctx, id, name, mode, content, replacement, anchor, start_line, end_line, old_text, new_text, section, expected_matches)
     case mode
+    when 'append'
+      text = Research.document_text(ctx, id, name)
+      ctx.write_document(name, Sections.append(text, content))
     when 'add_section', 'replace_section'
       text = Research.document_text(ctx, id, name)
       ctx.write_document(name, Sections.edit(text, mode, section, content))
@@ -234,15 +268,20 @@ module Research
       bytes = text.b
       needle = old_text.b
       count = 0
+      previous_end = 0
+      overlap = false
       offset = 0
       while (at = bytes.index(needle, offset))
+        overlap ||= at < previous_end
+        previous_end = at + needle.bytesize
         count += 1
         offset = at + 1
       end
-      unless count == 1
-        raise ParameterException, "old_text matched #{count} times in #{name}; supply one unique literal"
+      unless count == expected_matches
+        raise ParameterException, "old_text matched #{count} times in #{name}; expected #{expected_matches}"
       end
-      ctx.write_document(name, text.sub(old_text) { new_text })
+      raise ParameterException, 'old_text matches overlap; supply a longer literal' if overlap
+      ctx.write_document(name, text.gsub(old_text) { new_text })
     when 'replace_lines'
       Research.update_lines(ctx, id, name, replacement, anchor, start_line, end_line)
     when 'delete_lines'
@@ -306,7 +345,7 @@ module Research
 
     unless anchor.nil?
       observed = LineEdit.span(text, start_line, end_line)
-      unless observed == anchor
+      unless observed == anchor || (!anchor.end_with?("\n", "\r") && observed.sub(/\r?\n\z/, '') == anchor)
         raise ParameterException, Research.anchor_mismatch_message(
           id, name, start_line, end_line, observed, anchor, n, ctx.current
         )
@@ -433,12 +472,14 @@ module Research
     return 'no change' unless result['changed']
 
     case mode
+    when 'append'
+      "appended #{content.to_s.bytesize} bytes to #{Tasks.public_document_name(name)}"
     when 'add_section', 'replace_section'
       "#{mode} in #{Tasks.public_document_name(name)}"
     when 'create_document'
       "created #{Tasks.public_document_name(name)} (#{content.to_s.bytesize} bytes)"
     when 'replace_text'
-      "replaced one literal in #{Tasks.public_document_name(name)}"
+      "applied literal replacement in #{Tasks.public_document_name(name)}"
     when 'replace_document'
       "replaced #{Tasks.public_document_name(name)} (#{content.to_s.bytesize} bytes)"
     when 'replace_lines', 'delete_lines'

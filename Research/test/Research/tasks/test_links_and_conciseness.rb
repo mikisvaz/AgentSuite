@@ -54,6 +54,7 @@ class TestLinksAndConciseness < Test::Unit::TestCase
       d = chk['dossiers'].first
       broken = d['findings'].select { |f| f['category'] == 'local_link_broken' }
       assert_equal 1, broken.length, 'exactly one broken link'
+      assert_equal "../../claims/#{c['id']}/README.md", broken.first['suggested_target']
       assert_match(/#{h['id']}|C-001/, broken.first['detail'])
       assert broken.first['detail'].include?("../#{c['id']}/README.md"),
              'the ../<id> form is the one flagged'
@@ -139,7 +140,7 @@ class TestLinksAndConciseness < Test::Unit::TestCase
 
       src = File.join(project, 'e.tsv')
       File.binwrite(src, "a\n")
-      attach = dispatch(:evidence_attach, id: q['id'], expected_revision: 1,
+      attach = dispatch(:evidence_attach, compact: false, id: q['id'], expected_revision: 1,
                                           items: JSON.generate([{ 'source' => src, 'slot' => 's', 'mode' => 'copy' }]))
       attach_link_target = attach['items'].first['link'][/\]\((.*)\)\z/, 1]
 
@@ -170,7 +171,7 @@ class TestLinksAndConciseness < Test::Unit::TestCase
 
       src = File.join(project, 't.tsv')
       File.binwrite(src, "a\n")
-      att = dispatch(:evidence_attach, id: qid, expected_revision: 1,
+      att = dispatch(:evidence_attach, compact: false, id: qid, expected_revision: 1,
                                        items: JSON.generate([{ 'source' => src, 'slot' => 'x', 'mode' => 'copy' }]))
       assert_dead_free(dead, att, 'evidence_attach')
 
@@ -214,7 +215,7 @@ class TestLinksAndConciseness < Test::Unit::TestCase
       FileUtils.mkdir_p(File.dirname(File.join(project, rel)))
       File.binwrite(File.join(project, rel), "a\tb\n")
 
-      att = dispatch(:evidence_attach, id: q['id'], expected_revision: 1,
+      att = dispatch(:evidence_attach, compact: false, id: q['id'], expected_revision: 1,
                                        items: JSON.generate([{ 'source' => rel, 'slot' => 'rel', 'mode' => 'copy' }]))
       item = att['items'].first
       assert File.exist?(item['retained_location']),
@@ -276,7 +277,7 @@ class TestLinksAndConciseness < Test::Unit::TestCase
       q = dispatch(:dossier_create, type: 'question', title: 'Q')
       abs = File.join(project, 'abs.tsv')
       File.binwrite(abs, "z\n")
-      att = dispatch(:evidence_attach, id: q['id'], expected_revision: 1,
+      att = dispatch(:evidence_attach, compact: false, id: q['id'], expected_revision: 1,
                                        items: JSON.generate([{ 'source' => abs, 'slot' => 'abs', 'mode' => 'copy' }]))
       assert File.exist?(att['items'].first['retained_location'])
     end

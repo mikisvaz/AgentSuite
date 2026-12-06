@@ -47,6 +47,7 @@
 
 require 'json'
 require 'fileutils'
+require 'pathname'
 require_relative 'common'
 require_relative '../evidence'
 
@@ -348,6 +349,20 @@ module Research
   TYPE_LETTER = { 'Q' => 'question', 'C' => 'claim',
                   'H' => 'hypothesis' }.freeze
 
+  # Suggest only an existing canonical dossier entry named by the broken target.
+  def Research.dossier_link_suggestion(raw, containing_dir, root)
+    path, fragment = Research.link_path_fragment(raw)
+    match = path&.match(%r{(?:\A|/)([QCH]-\d{3,})(?:/README\.md)?/?\z})
+    return unless match
+
+    id = match[1]
+    target = File.join(Layout.dossier_dir(root, TYPE_LETTER.fetch(id[0]), id), Layout::DOC)
+    return unless File.file?(target)
+
+    relative = Pathname.new(target).relative_path_from(Pathname.new(containing_dir)).to_s
+    fragment ? "#{relative}##{fragment}" : relative
+  end
+
   def Research.check_local_links(root, dir, record, findings)
     counts = Hash.new(0)
     (record['documents'] || {}).each do |name, _digest|
@@ -364,22 +379,24 @@ module Research
           counts['in_code_fence'] += 1
           next
         end
-        classified = Research.classify_link(
-          raw, File.dirname(Store.view_path(dir, name)), root
-        )
+        containing_dir = File.dirname(Store.view_path(dir, name))
+        classified = Research.classify_link(raw, containing_dir, root)
         case classified['kind']
         when 'checked'
           counts['checked'] += 1
           next unless classified['broken']
 
           counts['local_link_broken'] += 1
-          findings << Research.check_finding(
+          finding = Research.check_finding(
             'local_link_broken',
             "document #{name.inspect} links to #{classified['raw'].inspect}: " \
             "resolves to #{classified['resolved'].inspect} which does not exist",
             'expected' => 'existing local target',
             'observed' => 'missing file'
           )
+          suggestion = Research.dossier_link_suggestion(raw, containing_dir, root)
+          finding['suggested_target'] = suggestion if suggestion
+          findings << finding
         when 'external_url' then counts['external_url'] += 1
         when 'out_of_scope' then counts['out_of_scope'] += 1
         when 'fragment_only' then counts['fragment_only'] += 1

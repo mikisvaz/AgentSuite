@@ -123,9 +123,13 @@ the span including the final newline of line 28. Line modes take
 through end of document pass `end_line` = `total_lines + 1` from the read.
 
 For a link or phrase inside a paragraph, use `replace_text` with
-`old_text`, `new_text`, and the revision you read. The old text must occur
-exactly once. For line edits, a read ending on line 23 includes line 23.
-To replace just that line, pass `start_line: 23, end_line: 24`.
+`old_text`, `new_text`, and the revision you read. A unique literal is required by default. For an intentional repeated edit, set
+`expected_matches` to its exact positive count. Overlapping matches reject.
+`replacement` and `new_text` are aliases in both text and line replacement.
+For a line edit, copy the read window’s `start_line`, `end_line_exclusive`,
+and `content` to the update’s `start_line`, `end_line`, and `anchor`.
+A read ending on line 23 includes line 23, so its exclusive end is 24.
+A line anchor may omit the span’s final LF or CRLF. All other bytes must match.
 
 ## evidence_attach
 Attach evidence files to a dossier, as retained copies or live references.
@@ -139,12 +143,13 @@ object store and writes an `evidence/<slot>/<name>` view; `mode:
 reference` retains only the source identity plus the digest observed at
 attach time. The batch is atomic: one invalid item rolls the whole call
 back, and directory sources or accidental name collisions fail loudly.
-Returns the new revision plus per-item `attachment` key and `sha256`;
-each item also supplies the exact arguments for a revision-pinned read.
+Returns the new revision, a digest prefix, a Markdown `readme_link` relative
+to any dossier README in this research store, and revision-pinned `evidence_read` arguments.
+Pass `compact: false` for full provenance, including the absolute `link`.
 
 For example, evaluate an entity property with `return_path` and pass the
 returned file path directly as `source` with `slot: "results"` and
-`mode: "copy"`. Use the returned Markdown `link` in the finding. To
+`mode: "copy"`. Use `readme_link` in any dossier README in this store. To
 inspect the same evidence later, pass the item's `evidence_read` object
 unchanged to the Research task of that name. The receipt still selects
 the original revision after another attachment replaces that key.
@@ -221,8 +226,8 @@ dossier_create  {type: question, title: "Does the intervention change the measur
 evidence_attach {id: Q-001, expected_revision: 1, items: [{source: "endpoint.tsv", slot: "data", mode: "copy"}]}
   -> {"id": "Q-001", ..., "revision": 2, "changed": true,
       "items": [{"attachment": "data/endpoint.tsv", ..., "mode": "copy",
-                 "sha256": "07a714…",
-                 "retained_location": "<project>/research/questions/Q-001/evidence/data/endpoint.tsv"}]}
+                 "digest_prefix": "07a71",
+                 "evidence_read": {"id": "Q-001", "revision": 2, "attachment": "data/endpoint.tsv"}}]}
 
 dossier_update  {id: Q-001, expected_revision: 2, mode: "replace_lines",
                  start_line: 2, end_line: 2, replacement: "answer line",

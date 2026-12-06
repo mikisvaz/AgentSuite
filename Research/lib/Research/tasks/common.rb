@@ -62,6 +62,15 @@ module Research
         File.expand_path('research', Dir.pwd)
       end
 
+      # Canonical Markdown link for citing a dossier from ANY document,
+      # inside or outside the store: the portable absolute form the tools
+      # already emit (dossier_create, evidence_attach). Copy it verbatim
+      # into authored text instead of reconstructing relative paths; the
+      # checker resolves absolute local links.
+      def dossier_link(root, type, id)
+        "[#{id}](#{Layout.doc_path(Layout.dossier_dir(root, type, id))})"
+      end
+
       # -------------------------------------------------------------
       # Types and ids (Manager ruling 2: exactly three types)
       # -------------------------------------------------------------

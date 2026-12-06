@@ -44,8 +44,8 @@ module Research
   input :items, :text, 'JSON array of attachment items: source (absolute path, or relative resolved against the working project), slot, name, mode (copy|reference), caption, replace, and declared script/parameters/inputs/receipt. mode "reference" retains NO source bytes — only the source identity plus the digest observed at attach time, with integrity re-checked against the live source on every later read — so use mode "copy" whenever the bytes themselves must be retained durably'
   input :change_note, :string, 'Human-readable note recorded with the new revision'
   input :change_kind, :select, 'Scientific or documentary change; omitted changes remain unclassified', nil, select_options: %w[scientific documentary]
-  input :compact, :boolean, 'Return digest prefixes, pinned read arguments and compact metadata; omit full hash fields', false
-  desc 'Attach evidence files (copy or reference mode) to a dossier. Batch-atomic: one invalid item rolls back the whole batch. Returns per-item retained locations and digests.'
+  input :compact, :boolean, 'Return digest prefixes, pinned read arguments and compact metadata; omit full provenance fields (default true; pass false for full metadata)', true
+  desc 'Attach evidence files (copy or reference mode) to a dossier. Batch-atomic: one invalid item rolls back the whole batch. Returns compact receipts with a README-relative Markdown link and pinned read arguments. Set compact to false for full provenance.'
   task :evidence_attach do |id, expected_revision, items, change_note, change_kind, compact|
     root = Tasks.store_root
     type, id = Tasks.parse_id!(id)
@@ -88,7 +88,11 @@ module Research
       Research.describe_attach_item(prepared, result, root, type, attached_at, prefixes)
     end
 
-    items_out = items_out.map { |item| EvidenceIdentity.compact(item) } if Tasks.truthy?(compact)
+    if Tasks.truthy?(compact)
+      items_out = items_out.map do |item|
+        EvidenceIdentity.compact(item).merge('readme_link' => item.fetch('readme_link'))
+      end
+    end
 
     {
       'id' => id,

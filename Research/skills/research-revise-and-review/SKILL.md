@@ -23,9 +23,10 @@ the read. Supply `document` for a supplement.
 
 | Mode | Arguments specific to the edit |
 |---|---|
-| `add_section` | `content` beginning with the new heading. Optional `section` selects its parent. |
-| `replace_section` | `section` and `content` containing the direct body. The selected heading and child sections stay in place. |
-| `replace_text` | `old_text` and `new_text` for one unique literal match. |
+| `append` | `content` — arbitrary Markdown appended at the document end. No parent or heading reasoning needed; the default for writing new findings. |
+| `add_section` | `content` with one or more complete sections (heading + body). Optional `section` selects the parent; heading levels must be one below it. |
+| `replace_section` | `section` plus `content` containing the complete replacement section including its heading. |
+| `replace_text` | `old_text` and `new_text` (alias `replacement`) for a localized edit. Default one unique literal. For repeated edits supply the exact `expected_matches`. |
 | `replace_lines` | `start_line`, exclusive `end_line`, and `replacement`. Optional `anchor` checks the original span. |
 
 For a section edit, get its selector from `dossier_read(outline: true)`.
@@ -85,13 +86,23 @@ longer body is insufficient for whole-body replacement.
    for background reading. For example, adding GRN corroboration from the same
    expression inputs changes the stated warrant and merits a scientific revision.
    Saving its reproduction command in a supplement and correcting heading
-   spacing are documentary changes.
+   spacing are documentary changes.   **A `reviewed@N` baseline is a historical fact, not a pointer you keep
+   current.** Never batch-refresh baselines to the latest revision numbers:
+   a question at revision 25 stays validly reviewed at 14 when every
+   intervening change was documentary. Refresh a baseline only after
+   actually re-reading and re-assessing the premise, as a `scientific`
+   change to the document that cites it. Updating numbers because they
+   are larger is a self-perpetuating loop — each refresh makes every
+   other baseline stale for no scientific reason, and it never converges.
 8. **Mechanical check**: `dossier_check` after structural work (attachments,
    links, captures) — missing/changed references, corrupted retained copies,
    broken local links. It is an integrity report: `status: "ok"` means the
    machinery is consistent, not that the science is right. Scientific review
    — whether the claim is warranted by the evidence — is a judgment you or a
-   reviewing agent make against the attachments; no task issues that verdict.
+   reviewing agent make against the attachments; no task issues that verdict.   A larger revision number on a linked dossier is not a finding:
+   `review_status: "current"` means the review is current as reviewed, and
+   `"review_suggested"` is a prompt to assess, not an instruction to update
+   the baseline.
 
 ## Example (narrow a claim after contrary evidence)
 
@@ -138,9 +149,8 @@ LLM.call_workflow(Research, :dossier_update,
 Notes the five-retry failures in real runs came from:
 - `end_line` is **exclusive**: `[26, 29)` covers lines 26-28 — passing 28
   would leave line 28 in place.
-- The `anchor` quotes the span text **including the final newline of the
-  last span line** (`…in progress.\n`, not `…in progress.`); quoting
-  without it mismatches.
+- Copy the read window’s `end_line_exclusive` to the update’s `end_line`.
+  Quote its `content` as the anchor. Only the final LF or CRLF may be omitted.
 - Line modes use `replacement` (the new span text); `content` is only for
   whole-document modes (`create_document` / `replace_document`).
 - To replace through the end of the document, pass `end_line` =

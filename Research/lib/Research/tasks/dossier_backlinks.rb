@@ -5,7 +5,7 @@ module Research
   input :id, :string, 'Target dossier whose incoming links and reviewed premises to inspect'
   input :limit, :integer, 'Number of source dossiers to scan per page (1..1000)', 100
   input :continuation, :string, 'Next source dossier offset'
-  desc 'Find authored links to a dossier and flag scientific or unclassified changes since an explicitly reviewed integer revision.'
+  desc 'Find authored links to a dossier and flag scientific or unclassified changes since an explicitly reviewed integer revision. Ordinary links are revision-independent mentions; a larger revision number alone never suggests review.'
   task :dossier_backlinks do |id, limit, continuation|
     root = Tasks.store_root
     type, id = Tasks.parse_id!(id)

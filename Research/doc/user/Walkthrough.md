@@ -13,11 +13,14 @@ in a temporary project.
 2. Attach evidence with `evidence_attach` as you produce it, citing the
    producing script in the item.
 3. Edit the entry document with `dossier_update` (line edits preserve
-   history; `change_note` records why).
+   history; `change_note` records why). `append` writes new Markdown at
+   the end; `replace_text` fixes a phrase; section modes restructure.
 4. `dossier_read` / `evidence_read` to inspect; `dossier_history` for what
    changed; `dossier_check` for mechanical integrity.
-5. Link dossiers with the Markdown links the tasks return
-   (`[C-001](…/claims/C-001/README.md)`) and check them with
+5. Link dossiers with the Markdown links the tasks return —
+   `dossier_create`, `dossier_update`, `dossier_read(overview: true)` and
+   `evidence_attach` all carry a canonical `link` field; copy it verbatim
+   instead of constructing relative paths by hand — and check them with
    `dossier_check`.
 
 ## Relative evidence sources
@@ -88,7 +91,7 @@ dossier_update {id: Q-001, expected_revision: 2, mode: "replace_lines",
 ```
 
 Spans are **one-based and half-open** — `[start_line, end_line)` — and
-`nil` `end_line` means "through end of document". `delete_lines` uses the
+`end_line` is required. Use `total_lines + 1` to edit through the end of the document. `delete_lines` uses the
 same span and needs no replacement text. An out-of-range span is rejected
 with the valid range in the message (`range_error.json`):
 

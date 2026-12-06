@@ -1,13 +1,14 @@
 # dossier_history: revision inventory browser plus optional text diff
 # of one authored document between two revisions.
 #
-# Contract: returns revision numbers, timestamps, change notes,
-# per-revision document set and attachment IDENTITIES (digests). NO
-# binary content ever appears in the output; historical authored
-# content is read through dossier_read; historical attachment bytes
-# through evidence_read (pointer text for references, retained bytes
-# for copies). The diff is a clearly-labeled line diff with one-based
-# line references consistent with dossier_read/update.
+# Contract: the DEFAULT view is a compact revision summary — revision
+# number, timestamp, change_kind, change_note, counts of documents and
+# attachments. Attachment inventories (keys, digests) are returned only
+# with detail: full or when a revision changes them; historical
+# document content and attachment bytes are NEVER returned here — read
+# them through dossier_read / evidence_read. The diff is a
+# clearly-labeled line diff with one-based line references consistent
+# with dossier_read/update.
 #
 # No mutations; uses the store's immutable revision records only.
 
@@ -22,11 +23,12 @@ module Research
   input :id, :string, 'Dossier id, e.g. Q-001'
   input :limit, :integer, 'Maximum revisions per page (default 100)', 100
   input :continuation, :string, 'Continuation token from a previous page'
+  input :detail, :select, "Revision detail: summary (default) shows revision, timestamp, change_kind, change_note, document and attachment counts; full additionally lists document names and attachment identities (keys, digests) for every revision; changes lists attachment identities only for revisions that change them", 'summary', select_options: %w[summary full changes]
   input :diff_document, :string, "When set, produce a line diff of this document between from_revision and to_revision ('README.md' or 'supplements/<name>')", nil, nofile: true
   input :from_revision, :integer, 'Diff start revision (default: first revision)'
   input :to_revision, :integer, 'Diff end revision (default: current revision)'
-  desc 'Browse the immutable revision inventory of a dossier: revisions, timestamps, change notes, document and attachment identities; optional line diff of one document between two revisions.'
-  task :dossier_history do |id, limit, continuation, diff_document, from_revision, to_revision|
+  desc 'Browse the immutable revision inventory of a dossier: compact revision summaries by default (revisions, timestamps, change kinds, change notes, document and attachment counts), full attachment identities with detail=full; optional line diff of one document between two revisions.'
+  task :dossier_history do |id, limit, continuation, detail, diff_document, from_revision, to_revision|
     root = Tasks.store_root
     type, = Tasks.parse_id!(id)
     dir = Layout.dossier_dir(root, type, id)
@@ -42,7 +44,7 @@ module Research
     offset = continuation.to_s.match?(/\A\d+\z/) ? continuation.to_i : 0
     page = all.reverse[offset, limit] || []
 
-    entries = page.map { |n| Research.describe_revision(root, type, id, n, current) }
+    entries = page.map { |n| Research.describe_revision(root, type, id, n, current, detail) }
 
     out = { 'id' => id, 'current_revision' => current['revision'],
             'total_revisions' => all.length,
@@ -60,27 +62,54 @@ module Research
 
 # internal helpers (module functions reached from the task body as Research.<name>)
 
-  def Research.describe_revision(root, type, id, number, current)
+  def Research.describe_revision(root, type, id, number, current, detail = 'summary')
     record = Store.read_revision(Layout.dossier_dir(root, type, id), number)
     docs = record['documents'] || {}
     atts = record['attachments'] || {}
     prefixes = EvidenceIdentity.prefixes(atts.values.map { |entry| EvidenceIdentity.digest(entry) })
 
-    { 'revision' => number,
-      'is_current' => number == current['revision'],
-      'timestamp' => record['timestamp'] || record['committed_at'],
-      'change_note' => record['change_note'],
-      'change_kind' => record.fetch('change_kind', 'unclassified'),
-      'documents' => docs.keys.sort,
-      'attachments' => atts.map { |key, info|
-        entry = info.is_a?(Hash) ? info : { 'digest' => info }
-        { 'key' => key, 'digest' => entry['digest'],
-          'digest_prefix' => prefixes.fetch(entry['digest']),
-          'mode' => entry['mode'] || 'copy' }.merge(entry.slice('size'))
-      }.sort_by { |a| a['key'] } }
+    entry = { 'revision' => number,
+              'is_current' => number == current['revision'],
+              'timestamp' => record['timestamp'] || record['committed_at'],
+              'change_note' => record['change_note'],
+              'change_kind' => record.fetch('change_kind', 'unclassified'),
+              'document_count' => docs.length,
+              'attachment_count' => atts.length }
+
+    if detail == 'full' || detail == 'changes'
+      include_atts = detail == 'full' ||
+                     attachment_set_changed?(root, type, id, number, atts)
+      if include_atts
+        entry['attachments'] = atts.map { |key, info|
+          e = info.is_a?(Hash) ? info : { 'digest' => info }
+          { 'key' => key, 'digest' => e['digest'],
+            'digest_prefix' => prefixes.fetch(e['digest']),
+            'mode' => e['mode'] || 'copy' }.merge(e.slice('size'))
+        }.sort_by { |a| a['key'] }
+        entry['attachments_changed'] = true
+      end
+      entry['documents'] = docs.keys.sort if detail == 'full'
+    end
+    entry
   rescue Store::Missing, Store::Corrupt => e
     { 'revision' => number,
       'unreadable' => "revision record r#{number} unreadable: #{e.message}" }
+  end
+
+  # Whether this revision's attachment inventory differs from the
+  # previous revision's (new key, dropped key or changed digest).
+  def Research.attachment_set_changed?(root, type, id, number, atts)
+    return true if number == 1
+    prev = Store.read_revision(Layout.dossier_dir(root, type, id), number - 1)
+    prev_atts = prev['attachments'] || {}
+    return true if prev_atts.empty? != atts.empty?
+    return true unless prev_atts.keys.sort == atts.keys.sort
+    atts.any? do |key, info|
+      old = prev_atts[key]
+      old = old['digest'] if old.is_a?(Hash)
+      digest = EvidenceIdentity.digest(info)
+      old != digest
+    end
   end
 
   def Research.decode_history_document(bytes)

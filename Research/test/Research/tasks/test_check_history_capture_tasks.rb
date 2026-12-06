@@ -188,7 +188,7 @@ class TestCheckHistoryCaptureTasks < Test::Unit::TestCase
                  'mode' => 'replace_lines',
                  'start_line' => 2, 'end_line' => 3,
                  'replacement' => "TWO\n", 'change_note' => 'line edit')
-    out = history
+    out = history('detail' => 'full')
     revs = out['revisions'].map { |r| r['revision'] }.sort
     assert_equal [1, 2, 3], revs
     assert_equal 3, out['total_revisions']
@@ -261,12 +261,17 @@ class TestCheckHistoryCaptureTasks < Test::Unit::TestCase
                                  'mode' => 'copy', 'replace' => true }]
                             )))
     assert_equal 3, rep['revision']
-    out = history
+    out = history('detail' => 'changes')
     r2 = out['revisions'].find { |r| r['revision'] == 2 }
     r3 = out['revisions'].find { |r| r['revision'] == 3 }
     old_sha = r2['attachments'].first['digest']
     new_sha = r3['attachments'].first['digest']
     refute_equal old_sha, new_sha
+    # the summary view stays compact: r1's inventories are omitted
+    plain = history
+    plain_r1 = plain['revisions'].find { |r| r['revision'] == 1 }
+    refute plain_r1.key?('attachments')
+    assert_equal 0, plain_r1['attachment_count']
   end
 
   # ---- dossier_capture ----------------------------------------------
@@ -356,7 +361,7 @@ class TestCheckHistoryCaptureTasks < Test::Unit::TestCase
 
   def test_capture_rejects_damaged_object_even_with_intact_evidence_view
     src = File.join(@sources, 'note.md')
-    item = run_task(:evidence_attach, 'id' => @id, 'expected_revision' => @rev,
+    item = run_task(:evidence_attach, 'compact' => false, 'id' => @id, 'expected_revision' => @rev,
                     'items' => JSON.generate([{ 'source' => src, 'slot' => 'data' }]))['items'].first
     File.binwrite(item.fetch('retained_location'), 'damaged object')
     File.binwrite(File.join(@dir, 'README.md'), "# External edit\n")

@@ -53,13 +53,14 @@ module Research
     def describe(id, type, revision, key, entry, prefixes)
       source_digest = digest(entry)
       retained_digest = Store.attachment_view_digest(entry)
+      object_path = File.join(Layout::TYPE_DIRS.fetch(type), id, Layout::STORE, Layout::OBJECTS, retained_digest)
       { 'digest_prefix' => prefixes.fetch(source_digest),
         'evidence_digest' => "sha256:#{source_digest}",
         'historical_citation' => "#{id}@#{revision}:#{key}",
         'retained_digest' => retained_digest,
         'retained_kind' => entry.is_a?(Hash) && entry['mode'] == 'reference' ? 'reference_pointer' : 'copy',
-        'project_locator' => File.join('research', Layout::TYPE_DIRS.fetch(type), id,
-                                       Layout::STORE, Layout::OBJECTS, retained_digest),
+        'readme_link' => "[#{key}](../../#{object_path})",
+        'project_locator' => File.join('research', object_path),
         'evidence_read' => { 'id' => id, 'revision' => revision, 'attachment' => key } }
     end
   end

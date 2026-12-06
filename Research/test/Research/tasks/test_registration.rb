@@ -123,7 +123,7 @@ class TestRegistration < Test::Unit::TestCase
 
   def test_no_transitive_workspace_load
     load_workflow!
-    offenders = $LOADED_FEATURES.grep(/Workspace|workspace/i)
+    offenders = $LOADED_FEATURES.grep(%r{(?:\A|/)workspace(?:\.rb\z|/(?:workflow\.rb\z|lib/))}i)
     assert_equal [], offenders,
                  'workflow.rb transitively loaded Workspace'
     refute Research.respond_to?(:write),

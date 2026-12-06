@@ -35,7 +35,7 @@ class TestEvidenceTasksExported < Test::Unit::TestCase
   end
 
   def attach(items, expected = @rev, extra = {})
-    run_task(:evidence_attach, @p.merge('id' => @id,
+    run_task(:evidence_attach, @p.merge('id' => @id, 'compact' => false,
                                         'expected_revision' => expected,
                                         'items' => JSON.generate(items)).merge(extra))
   end

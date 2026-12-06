@@ -40,7 +40,7 @@ module Research
   input :outline, :boolean, 'Return the ATX headings and section selectors for this document', false
   input :section, :string, 'Read one subtree using an outline selector (e.g. L3)', nil, nofile: true
   input :body_only, :boolean, 'With section, read its editable direct body for replace_section. Follow continuation for additional pages.', false
-  desc 'Read authored text documents of a dossier with bounded ranges and continuation. Raw text is returned separately from line-number metadata. Evidence binaries are rejected here.'
+  desc 'Read authored text documents of a dossier with bounded ranges and continuation. Use start_line and end_line_exclusive from the read window for a line edit. Evidence binaries are rejected here.'
   task :dossier_read do |id, document, revision, overview, start_line, max_lines, outline, section, body_only|
     root = Tasks.store_root
     type, id = Tasks.parse_id!(id)
@@ -142,6 +142,7 @@ module Research
       'total_lines' => total,
       'start_line' => start_line,
       'end_line' => [last_returned, total].min,
+      'end_line_exclusive' => start_line + window.length,
       'lines_returned' => window.length,
       'content' => window.join,
       'continuation' => remaining.positive? ? (last_returned + 1).to_s : nil,
@@ -151,6 +152,7 @@ module Research
 
   # Compact overview: entry document (bounded) plus inventory of
   # authored documents and evidence attachments (metadata only).
+  # Carries the canonical dossier link for citing from any document.
   def Research.read_overview(cur, record, effective, type, id)
     dir = cur['dir']
 
@@ -189,6 +191,7 @@ module Research
       'type' => type,
       'revision' => effective,
       'current_revision' => cur['revision'],
+      'link' => Tasks.dossier_link(Tasks.store_root, type, id),
       'entry_document' => entry_meta,
       'documents' => docs,
       'attachments' => atts

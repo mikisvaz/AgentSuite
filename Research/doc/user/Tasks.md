@@ -80,8 +80,10 @@ Document output (`read_default.json`): `{id, type, document, revision,
 current_revision, total_lines, start_line, end_line, lines_returned,
 content, continuation, truncated}` — revision and the line range are
 always present so line edits can be applied against a known state.
-Overview output (`overview.json`): `{id, type, revision, entry_document:
-{name, title, total_lines, digest}, documents, attachments}`.
+Overview output (`overview.json`): `{id, type, revision, link,
+entry_document: {name, title, total_lines, digest}, documents,
+attachments}` — `link` is the dossier's canonical Markdown link for
+citing it from any document.
 
 Errors: unknown id; unknown document; evidence binaries offered as text.
 
@@ -90,24 +92,30 @@ Errors: unknown id; unknown document; evidence binaries offered as text.
 ```
 Research.input :id, :string, 'Dossier id, e.g. Q-001'
 Research.input :expected_revision, :integer, 'Revision the caller read; rejects concurrent edits (optimistic concurrency)'
-Research.input :mode, :select, 'Update mode: create_document, replace_document, replace_lines, delete_lines, replace_text, add_section or replace_section', nil, select_options: UPDATE_MODES
+Research.input :mode, :select, 'Update mode: create_document, replace_document, replace_lines, delete_lines, replace_text, append, add_section or replace_section', nil, select_options: UPDATE_MODES
 Research.input :document, :string, "Target authored document: 'README.md' (default) or 'supplements/<name>'", 'README.md', nofile: true
-Research.input :content, :text, 'Document modes take full text. add_section takes the new heading and body. replace_section takes only the direct body returned by dossier_read(body_only: true).', nil, nofile: true
+Research.input :content, :text, 'Document modes take full text. append takes arbitrary Markdown appended verbatim. add_section takes one or more Markdown sections (heading + body) inserted under the parent. replace_section takes the complete replacement section, including its heading.', nil, nofile: true
 Research.input :replacement, :text, 'Replacement text for the one-based half-open span [start_line, end_line)', nil, nofile: true
 Research.input :start_line, :integer, 'First line of the edited span (one-based)'
 Research.input :end_line, :integer, 'End of the edited span (exclusive); required for replace_lines and delete_lines — to edit through end of document pass total_lines + 1 from the read'
 Research.input :anchor, :text, 'Optional content anchor: the exact text currently occupying [start_line, end_line); a mismatch rejects the edit before anything is staged, guarding against stale line numbers. Verifies the CURRENT TEXT of the stated span only — identical text at another position also matches, and an empty span anchors against "" (no position protection for insertions)', nil, nofile: true
 Research.input :change_note, :string, 'Human-readable note recorded with the new revision'
 Research.input :old_text, :text, 'Exact nonempty text to find once for replace_text', nil, nofile: true
+Research.input :expected_matches, :integer, 'Exact positive literal match count for replace_text (default 1)'
 Research.input :new_text, :text, 'Literal replacement for replace_text', nil, nofile: true
 Research.input :change_kind, :select, 'Scientific or documentary change; omitted changes remain unclassified', nil, select_options: %w[scientific documentary]
-Research.input :section, :string, 'Revision-local outline selector. Parent for add_section, target for replace_section', nil, nofile: true
-Research.desc 'add_section and replace_section take content. replace_text takes old_text and new_text. replace_lines takes start_line, exclusive end_line, replacement and optional anchor. Apply revisioned edits to authored documents: create, replace or line-span edit. Optimistic concurrency on expected_revision; optional anchor verifies the addressed span first; no-op edits create no revision.'
+Research.input :section, :string, 'Revision-local outline selector. Parent for add_section, target section for replace_section; not used by append', nil, nofile: true
+Research.desc 'append takes arbitrary Markdown; add_section inserts Markdown section(s) under a parent; replace_section replaces the selected section, including its heading and descendants. replace_text takes old_text and new_text. replace_lines takes start_line, exclusive end_line, replacement and optional anchor. Apply revisioned edits to authored documents: create, replace or line-span edit. Optimistic concurrency on expected_revision; optional anchor verifies the addressed span first; no-op edits create no revision.'
 ```
 
 Output (`update_lines.json`, `delete_lines.json`): `{id, type, document,
-mode, changed, revision, previous_revision, change_summary, change_note}`.
-A no-op edit returns `changed: false` and creates no revision.
+link, mode, changed, revision, previous_revision, change_summary, change_note}`.
+A no-op edit returns `changed: false` and creates no revision. The
+`link` field is the dossier's canonical Markdown link — the absolute
+portable form, resolvable by the checker and identical in
+`dossier_create`, `dossier_read(overview: true)` and `evidence_attach` —
+to cite this dossier from any document without reconstructing relative
+paths.
 
 Line-mode results also carry an `update_echo` after-state: `total_lines`,
 `lines_removed`, `lines_inserted`, `newline_normalized` and a `context`
@@ -125,9 +133,31 @@ the valid range in the message (`range_error.json`); placeholder markers
 in content/replacement/change_note (`placeholder_guard.json`).
 
 For a link or phrase inside a paragraph, use `replace_text` with
-`old_text`, `new_text`, and the revision you read. The old text must occur
-exactly once. For line edits, a read ending on line 23 includes line 23.
-To replace just that line, pass `start_line: 23, end_line: 24`.
+`old_text`, `new_text`, and the revision you read. A unique literal is required by default. For an intentional repeated edit, set
+`expected_matches` to its exact positive count. Overlapping matches reject.
+`replacement` and `new_text` are aliases in both text and line replacement.
+For a line edit, copy the read window’s `start_line`, `end_line_exclusive`,
+and `content` to the update’s `start_line`, `end_line`, and `anchor`.
+A read ending on line 23 includes line 23, so its exclusive end is 24.
+A line anchor may omit the span’s final LF or CRLF. All other bytes must match.
+
+`append` writes arbitrary Markdown to the end of the document — no
+heading structure, parent section or outline reasoning is required; a
+missing trailing newline is added automatically (CRLF documents keep CRLF).
+`add_section` inserts the supplied section(s) under the selected parent:
+the content may be a single section (one heading plus body) or a run of
+sibling sections at that level, and their headings must be one level
+below the parent (`## …` under an `# L1` parent). `replace_section`
+replaces the selected section **including its heading and all its
+descendants** with the supplied complete section. Section validation
+errors report the selected parent, the expected level and the heading
+levels actually found, so a rejected edit names the mismatch rather than
+just a rule. Section selectors are revision-local outline entries
+(`1`, `1.2`, …) from `dossier_read(outline: true)`.
+
+For a body-only edit that preserves an existing heading tree, combine
+`dossier_read(section: …, body_only: true)` with
+`replace_lines` on the returned line span.
 
 ## evidence_attach
 
@@ -137,7 +167,7 @@ Research.input :expected_revision, :integer, 'Revision the caller read; rejects 
 Research.input :items, :text, 'JSON array of attachment items: source (absolute path, or relative resolved against the working project), slot, name, mode (copy|reference), caption, replace, and declared script/parameters/inputs/receipt. mode "reference" retains NO source bytes — only the source identity plus the digest observed at attach time, with integrity re-checked against the live source on every later read — so use mode "copy" whenever the bytes themselves must be retained durably'
 Research.input :change_note, :string, 'Human-readable note recorded with the new revision'
 Research.input :change_kind, :select, 'Scientific or documentary change; omitted changes remain unclassified', nil, select_options: %w[scientific documentary]
-Research.input :compact, :boolean, 'Return digest prefixes and pinned read arguments', false
+Research.input :compact, :boolean, 'Return a compact receipt with a README-relative link and pinned read arguments', true
 Research.desc 'Attach evidence files (copy or reference mode) to a dossier. Batch-atomic: one invalid item rolls back the whole batch. Returns per-item retained locations and digests.'
 ```
 
@@ -149,11 +179,25 @@ actionable error (`base_path.json`). Resolution is not authorization: the
 source is still checked against the process's sandbox read grants
 (`escape.json`), and destination escapes are rejected.
 
-Output (`attach.json`): `{id, type, revision, changed, items:
+The default item contains `attachment`, `digest_prefix`, `retained_kind`,
+`readme_link` and revision-pinned `evidence_read` arguments. Paste
+`readme_link` in any dossier README in this store. It targets the immutable
+retained copy or reference pointer and remains valid if the project moves.
+Use the full receipt’s absolute `link` when citing from a supplement or other document.
+
+Full output (`compact: false`, `attach.json`): `{id, type, revision, changed, items:
 [{attachment, id, revision, slot, name, mode, source, sha256, size,
 attached_at, caption?, retained_location, link, citation, evidence_read: {id, revision, attachment}}], warnings?}`.
 
 The retained location points to the immutable copy or reference-pointer object. Pass the returned `evidence_read` arguments unchanged to read this revision.
+
+Cite from authored text with the fields the full attach result already
+returns — no extra call needed: the Markdown `link` is the canonical
+citation link (copy it verbatim into the document; the checker resolves
+it), `historical_citation` (`Q-001@2:data/tbl.tsv`) is the compact
+durable identifier, and `evidence_read` reopens the same revision later.
+`evidence_read` is for revisiting already-registered evidence, not a
+prerequisite for citing it.
 
 Mode semantics: `copy` retains exact bytes in the dossier store (digest
 from retained bytes); `reference` retains the source identity plus the
@@ -210,7 +254,7 @@ unsupported_syntax?}, findings}], finding_count, not_checked}`.
 
 Link checking resolves ordinary local Markdown links relative to the
 containing document (evidence links, cross-kind links, supplementary
-documents, images); absolute generated links are resolved, not skipped;
+documents, images); a broken relative dossier entry link can carry a verified `suggested_target` relative to the containing document. Absolute generated links are resolved, not skipped;
 fenced code blocks are skipped and counted; fragments are separated from
 file paths and never validated; reference-style links and HTML anchors
 count as `unsupported_syntax`, never silently treated as checked; the
@@ -218,6 +262,14 @@ bare-ID pseudo-link form (`[x](C-001/README.md)`) remains supported;
 resolution is constrained inside the research root. `not_checked` states
 exactly which categories were not validated — a clean result never
 implies skipped links were checked.
+
+The check is mechanical: a broken link or corrupted retained evidence is
+an integrity problem; a newer revision of a linked dossier is **not** a
+finding at all. Ordinary links identify dossiers independently of their
+revision. Whether a `reviewed@N` premise warrants scientific
+reassessment is reported by `dossier_backlinks`, which distinguishes
+scientific and documentary changes since the reviewed revision — a
+larger revision number alone never suggests an edit here.
 
 Errors: unknown id; out-of-range limit. Read-only: findings never mutate.
 
@@ -227,17 +279,22 @@ Errors: unknown id; out-of-range limit. Read-only: findings never mutate.
 Research.input :id, :string, 'Dossier id, e.g. Q-001'
 Research.input :limit, :integer, 'Maximum revisions per page (default 100)', 100
 Research.input :continuation, :string, 'Continuation token from a previous page'
+Research.input :detail, :select, "Revision detail: summary (default) shows revision, timestamp, change_kind, change_note, document and attachment counts; full additionally lists document names and attachment identities (keys, digests) for every revision; changes lists attachment identities only for revisions that change them", 'summary', select_options: %w[summary full changes]
 Research.input :diff_document, :string, "When set, produce a line diff of this document between from_revision and to_revision ('README.md' or 'supplements/<name>')", nil, nofile: true
 Research.input :from_revision, :integer, 'Diff start revision (default: first revision)'
 Research.input :to_revision, :integer, 'Diff end revision (default: current revision)'
-Research.desc 'Browse the immutable revision inventory of a dossier: revisions, timestamps, change notes, document and attachment identities; optional line diff of one document between two revisions.'
+Research.desc 'Browse the immutable revision inventory of a dossier: compact revision summaries by default (revisions, timestamps, change kinds, change notes, document and attachment counts), full attachment identities with detail=full; optional line diff of one document between two revisions.'
 ```
 
 Output (`history.json`): `{id, current_revision, total_revisions,
-revisions: [{revision, is_current, timestamp, change_note, documents,
-attachments: [{key, digest, mode, size}]}], continuation}` and, when
-`diff_document` is set, a `diff` entry. Full technical detail is retained
-here and in `evidence_read`; concise task outputs do not remove it.
+revisions: [{revision, is_current, timestamp, change_kind, change_note,
+document_count, attachment_count}], continuation}` by default. With
+`detail: full` every revision also lists `documents` and
+`attachments: [{key, digest, digest_prefix, mode, size}]`; with
+`detail: changes` only revisions whose attachment inventory changed list
+their `attachments`. When `diff_document` is set, a `diff` entry is
+added. Historical document content and attachment bytes are never
+returned here — read them through `dossier_read` / `evidence_read`.
 
 ## dossier_capture
 
@@ -265,7 +322,7 @@ placeholder markers in captured bytes.
 Research.input :id, :string, 'Target dossier whose incoming links and reviewed premises to inspect'
 Research.input :limit, :integer, 'Number of source dossiers to scan per page (1..1000)', 100
 Research.input :continuation, :string, 'Next source dossier offset'
-Research.desc 'Find authored links to a dossier and flag scientific or unclassified changes since an explicitly reviewed integer revision.'
+Research.desc 'Find authored links to a dossier and flag scientific or unclassified changes since an explicitly reviewed integer revision. Ordinary links are revision-independent mentions; a larger revision number alone never suggests review.'
 ```
 
 Pass the upstream `id` to find incoming links. Each result locates the
@@ -273,14 +330,19 @@ source dossier, document, integer revision, line and enclosing heading.
 The page limit counts source dossiers. For a proposition used as a
 premise, record the integer revision reviewed in the Markdown link title,
 for example `[panel definition](../../claims/C-001/README.md "reviewed@3")`.
-Other links are mentions. The scanner supports single-line inline links.
+Other links are mentions — an ordinary dossier link identifies the
+dossier, independently of its revision, and never needs updating merely
+because the target advanced. The scanner supports single-line inline links.
 Heading fragments are outside the mechanical check.
 
 Scientific changes since the reviewed baseline suggest review and include
 the author's reason. Documentary changes alone leave the premise current.
 Unclassified changes, including older journal entries, surface as
 uncertain. The task leaves dependent text under the author's control.
-After review, use a guarded edit to revise the text or advance the baseline.
+A reviewed revision is a historical fact: it advances only after actual
+reassessment of the premise, never because a larger revision number
+exists, and never by batch-editing dependent dossiers. After review, use a
+guarded edit to revise the text or advance the baseline.
 
 ## Section reads and edits
 
@@ -295,19 +357,39 @@ the inclusive last returned line.
 For editing, pass `body_only: true` with the selector. The response echoes
 `section`, `revision`, and the full editable span
 `[body_start_line, body_end_line_exclusive)` on every page. Follow
-`continuation` at that revision and join all pages before replacing the body.
-An empty body has equal span endpoints. To clear a populated body, pass the populated body’s returned bounds to `delete_lines`.
+`continuation` at that revision and join all pages before replacing the body
+with `replace_lines` on the returned span. An empty body has equal span
+endpoints. To clear a populated body, pass the populated body’s returned
+bounds to `delete_lines`.
 
-Use `add_section` with `content` beginning with the new heading.
-Supply the parent's selector to append a child one heading level deeper.
-Omit the parent to append a root section. Insertion supplies missing blank-line separators using the document’s line ending and preserves supplied content. Use `replace_section` with the
-selected section and its new direct body (without headings). Child
-sections and the selected heading survive the edit. Both operations take
-the ordinary `expected_revision` guard.
+Three structurally aware write modes, all guarded by
+`expected_revision`:
+
+- `append` writes arbitrary Markdown at the end of the document. No
+  parent, heading level or hierarchy reasoning is needed — use it for
+  adding findings, evidence narratives or reproduction sections. A
+  missing trailing newline is supplied automatically using the
+  document’s line ending.
+- `add_section` inserts the supplied Markdown section(s) under the
+  parent named by `section` (omit the parent to append root sections).
+  The content is the complete section text: a heading line plus its
+  body, and it may include several sibling sections at that level, each
+  beginning with a heading one level below the parent. Validation
+  errors name the selected parent, the expected level and the heading
+  levels found, so one rejection is enough to correct the input.
+  Missing blank-line separators are supplied using the document’s line
+  ending; supplied content is preserved.
+- `replace_section` replaces the selected section **including its
+  heading and all descendant sections** with the complete new section
+  text supplied in `content`. To keep the heading and edit only the
+  body, read the body span (`body_only: true`) and use `replace_lines`.
+
+For plain intra-paragraph edits, `replace_text` remains the simplest
+mode.
 
 ## Evidence shortcuts and revision notes
 
-For routine agent work, pass `compact: true` on attach or read. It returns the short digest and pinned read arguments, plus the requested text on reads. Use the pinned arguments without `compact` for full provenance, links and locations.
+Attachment receipts are compact by default. On reads, pass `compact: true` for a short result. It returns the short digest and pinned read arguments, plus the requested text on reads. Use the pinned arguments without `compact` for full provenance, links and locations.
 
 Full attach and read results include `digest_prefix`, full `evidence_digest`,
 `project_locator`, `retained_kind`, `retained_digest`, and pinned
