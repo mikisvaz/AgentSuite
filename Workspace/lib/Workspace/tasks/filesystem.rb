@@ -38,11 +38,11 @@ module Workspace
                                            base_path: Dir.pwd)
 
     unless decision.allowed
-      if mode == :read
-        raise SandboxAccessViolation, "Path #{path} not read allowed. Allowed paths:\n    #{describe_allowed_paths}"
-      else
-        raise SandboxAccessViolation, "Path #{path} not write allowed. Allowed paths:\n    #{describe_allowed_paths}"
-      end
+      raise SandboxAccessViolation,
+        "Path #{path} not #{mode} allowed " \
+        "(#{decision.reason}). " \
+        "Workspace root: #{Workspace.root}. " \
+        "Use sandbox_paths to inspect available grants."
     end
 
     path
@@ -767,42 +767,279 @@ module Workspace
   # ---------------------------------------------------------------------
   # sandbox_paths. realized_mounts is opt-in (verbose).
   # ---------------------------------------------------------------------
-  input :verbose, :boolean, 'Include the verbose realized_mounts field (the mount table of the reporting process). Default false keeps the lean root/grants/mounts output.', false
-  task :sandbox_paths => :json do |verbose|
-    writable = [Workspace.root, Workspace.allowed_paths].flatten.compact.uniq
-    readable = Workspace.allowed_read_paths.flatten.compact.uniq
+  #input :verbose, :boolean, 'Include the verbose realized_mounts field (the mount table of the reporting process). Default false keeps the lean root/grants/mounts output.', false
+  #task :sandbox_paths_old => :json do |verbose|
+  #  writable = [Workspace.root, Workspace.allowed_paths].flatten.compact.uniq
+  #  readable = Workspace.allowed_read_paths.flatten.compact.uniq
 
-    classify = lambda do |paths|
-      paths.collect do |p|
-        expanded = File.expand_path(p.to_s)
-        classify_path(expanded).merge(origin: path_origin(expanded))
-      end
+  #  classify = lambda do |paths|
+  #    paths.collect do |p|
+  #      expanded = File.expand_path(p.to_s)
+  #      classify_path(expanded).merge(origin: path_origin(expanded))
+  #    end
+  #  end
+
+  #  bwrap = begin
+  #            find_bwrap
+  #          rescue
+  #            nil
+  #          end
+
+  #  result = {
+  #    root: Workspace.root.to_s,
+  #    pwd: ENV['PWD'] || Dir.pwd,
+  #    pwd_realpath: File.realpath(Dir.pwd),
+  #    home: ENV['HOME'],
+  #    bwrap: bwrap.nil? ? nil : bwrap.to_s,
+  #    note: "File tasks check their input paths against Scout-AI grants. Reads accept writable and read grants. Writes require a writable location. For commands, mounts shows the base bwrap plan with host source, child destination and mode. Command-specific mounts are added at launch. Pass verbose=true to include realized_mounts, the mount table of the reporting process.",
+  #    writable: classify.call(writable),
+  #    readable: classify.call(readable),
+  #    mounts: sandbox_mount_plan.collect do |m|
+  #      {source: m.source, destination: m.destination, mode: m.mode.to_s,
+  #       requested_path: m.requested_path, redirect: m.destination != m.requested_path}
+  #    end,
+  #  }
+
+  #  result[:realized_mounts] = realized_mounts if verbose
+  #  result
+  #end
+
+
+  input :detail, :select, 'Diagnostic detail: summary, grants, mounts or realized', :summary, select_options: %w(summary grants mounts realized)
+  input :path, :string, 'Check read/write authorization and base mount coverage for a specific path'
+  input :filter, :string, 'Only include inventory entries containing this literal substring'
+  input :offset, :integer, 'Number of matching inventory entries to skip', 0
+  input :limit, :integer, 'Maximum inventory entries to return (maximum 50)', 10
+  task :sandbox_paths => :json do |detail, path, filter, offset, limit|
+    require 'json'
+
+    detail = (detail || :summary).to_s
+    offset = Integer(offset || 0)
+    limit = Integer(limit || 10)
+    filter = filter.to_s
+
+    unless %w(summary grants mounts realized).include?(detail)
+      raise ParameterException, "Unknown sandbox detail: #{detail}"
     end
 
-    bwrap = begin
-              find_bwrap
-            rescue
-              nil
-            end
+    raise ParameterException, 'offset must be nonnegative' if offset < 0
+    raise ParameterException, 'limit must be positive' unless limit > 0
+
+    limit = [limit, 50].min
+
+    root = Workspace.root.to_s
+
+    writable_paths = Workspace.allowed_paths.map(&:to_s)
+    readable_paths = Workspace.allowed_read_paths.map(&:to_s)
+
+    writable = ([root] + writable_paths).
+      reject(&:empty?).
+      map { |p| File.expand_path(p) }.
+      uniq.sort
+
+    readable = readable_paths.
+      reject(&:empty?).
+      map { |p| File.expand_path(p) }.
+      uniq.sort - writable
+
+    bwrap = find_bwrap
 
     result = {
-      root: Workspace.root.to_s,
+      root: root,
       pwd: ENV['PWD'] || Dir.pwd,
       pwd_realpath: File.realpath(Dir.pwd),
-      home: ENV['HOME'],
       bwrap: bwrap.nil? ? nil : bwrap.to_s,
-      note: "File tasks check their input paths against Scout-AI grants. Reads accept writable and read grants. Writes require a writable location. For commands, mounts shows the base bwrap plan with host source, child destination and mode. Command-specific mounts are added at launch. Pass verbose=true to include realized_mounts, the mount table of the reporting process.",
-      writable: classify.call(writable),
-      readable: classify.call(readable),
-      mounts: sandbox_mount_plan.collect do |m|
-        {source: m.source, destination: m.destination, mode: m.mode.to_s,
-         requested_path: m.requested_path, redirect: m.destination != m.requested_path}
-      end,
+      detail: detail,
+      writable_count: writable.length,
+      readable_count: readable.length
     }
 
-    result[:realized_mounts] = realized_mounts if verbose
+    # Serialize a mount without changing the mount planner.
+    mount_record = lambda do |m|
+      {
+        source: m.source,
+        destination: m.destination,
+        mode: m.mode.to_s,
+        requested_path: m.requested_path,
+        redirect: m.destination != m.requested_path
+      }
+    end
+
+    # Paginate inventory results. In addition to the item count,
+    # use a byte budget to handle long paths and mount options.
+    paginate = lambda do |items, transform|
+      entries = []
+      bytes = 0
+      byte_budget = 8192
+      oversized_entry = false
+
+      (items.drop(offset).first(limit) || []).each do |item|
+        entry = transform.call(item)
+        size = JSON.generate(entry).bytesize + 1
+
+        break if !entries.empty? && bytes + size > byte_budget
+
+        # Always return at least one entry so pagination can advance.
+        oversized_entry = true if size > byte_budget
+
+        entries << entry
+        bytes += size
+      end
+
+      next_offset = offset + entries.length
+      more = next_offset < items.length
+
+      {
+        total: items.length,
+        offset: offset,
+        returned: entries.length,
+        next_offset: more ? next_offset : nil,
+        truncated: more,
+        oversized_entry: oversized_entry,
+        entries: entries
+      }
+    end
+
+    # ---------------------------------------------------------------
+    # Targeted path diagnostics.
+    # ---------------------------------------------------------------
+    unless path.nil? || path.to_s.empty?
+      spelling = path.to_s
+
+      spelling = File.expand_path(spelling) if spelling.start_with?('~')
+
+      decisions = {}
+
+      [:read, :write].each do |mode|
+        decision = LLM::Sandbox.authorize_path(
+          spelling,
+          root: root,
+          writable_paths: writable_paths,
+          read_paths: readable_paths,
+          mode: mode,
+          base_path: Dir.pwd
+        )
+
+        decisions[mode] = {
+          allowed: decision.allowed,
+          reason: decision.reason,
+          grant: decision.grant
+        }
+
+        if decision.allowed
+          decisions[mode][:canonical_path] = decision.canonical_path
+          decisions[mode][:exists] = decision.exists
+        end
+      end
+
+      expanded = File.expand_path(spelling, Dir.pwd)
+
+      # Match mount destinations rather than canonical host sources.
+      # These can differ, particularly when symlinks are involved.
+      candidates = sandbox_mount_plan.select do |m|
+        LLM::Sandbox.inside?(expanded, m.destination) ||
+          LLM::Sandbox.inside?(expanded, m.requested_path)
+      end
+
+      candidates = candidates.sort_by do |m|
+        -[m.destination.length, m.requested_path.length].max
+      end
+
+      result[:detail] = 'path'
+      result[:path] = spelling
+      result[:expanded_path] = expanded
+      result[:authorization] = decisions
+      result[:base_mount_candidates] =
+        candidates.first(3).map(&mount_record)
+
+      result[:note] =
+        'Authorization describes the Ruby filesystem policy. ' \
+        'Mount candidates describe lexical coverage in the base ' \
+        'bwrap plan, not verified subprocess visibility. ' \
+        'Command-specific runtime mounts are added at launch.'
+
+      next result
+    end
+
+    # ---------------------------------------------------------------
+    # Compact summary.
+    # ---------------------------------------------------------------
+    case detail
+    when 'summary'
+      result[:note] =
+        'File access is governed by read/write grants. ' \
+        'Use path to diagnose a specific path, or detail=grants ' \
+        'or detail=mounts for a paginated inventory.'
+
+    # ---------------------------------------------------------------
+    # Authorization grants.
+    # ---------------------------------------------------------------
+    when 'grants'
+      items = writable.map { |p| [p, 'read-write'] } +
+              readable.map { |p| [p, 'read-only'] }
+
+      unless filter.empty?
+        items = items.select { |p, _mode| p.include?(filter) }
+      end
+
+      transform = lambda do |item|
+        p, mode = item
+
+        classify_path(p).merge(
+          mode: mode,
+          origin: path_origin(p)
+        )
+      end
+
+      result[:filter] = filter unless filter.empty?
+      result[:grants] = paginate.call(items, transform)
+
+    # ---------------------------------------------------------------
+    # Planned bubblewrap mounts.
+    # ---------------------------------------------------------------
+    when 'mounts'
+      items = sandbox_mount_plan
+
+      unless filter.empty?
+        items = items.select do |m|
+          [m.source, m.destination, m.requested_path].any? do |p|
+            p.to_s.include?(filter)
+          end
+        end
+      end
+
+      result[:filter] = filter unless filter.empty?
+      result[:mounts] = paginate.call(items, mount_record)
+
+      result[:note] =
+        'Base bwrap mount plan. Interpreter-specific runtime ' \
+        'mounts and other per-command additions are not included.'
+
+    # ---------------------------------------------------------------
+    # Realized mounts of the reporting process.
+    # ---------------------------------------------------------------
+    when 'realized'
+      items = realized_mounts || []
+
+      unless filter.empty?
+        items = items.select do |m|
+          m[:mountpoint].to_s.include?(filter) ||
+            m[:device].to_s.include?(filter)
+        end
+      end
+
+      result[:filter] = filter unless filter.empty?
+      result[:realized_mounts] =
+        paginate.call(items, lambda { |m| m })
+
+      result[:note] =
+        'Mount table of the reporting process, not necessarily ' \
+        'that of a Workspace execution subprocess.'
+    end
+
     result
   end
+
 
   task :pwd => :string do
     ENV['PWD'] || Dir.pwd

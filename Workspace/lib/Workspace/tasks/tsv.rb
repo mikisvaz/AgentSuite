@@ -311,7 +311,7 @@ module Workspace
   input :sep, :string, 'Column separator', "\t"
   input :sep2, :string, 'Multi-value separator', '|'
   input :header_hash, :string, 'Header marker', '#'
-  input :merge, :string, 'Duplicate-key merge: true, false, concat', nil
+  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
   input :one2one, :boolean, 'Use Scout one2one behavior', false
   task tsv_info: :json do |file, key_field, fields, type, sep, sep2, header_hash, merge, one2one|
     TSVTasks.file!(file); TSVTasks.type!(type)
@@ -352,7 +352,7 @@ module Workspace
   input :cast, :string, 'Cast parsed values: to_i or to_f', nil
   input :select, :string, 'Scout selection option', nil
   input :grep, :string, 'Scout grep option', nil
-  input :merge, :string, 'Duplicate-key merge: true, false, concat', true
+  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
   input :one2one, :boolean, 'Use Scout one2one behavior', false
   input :field, :string, 'Scout convenience field option', nil
   input :identifiers, :path, 'Identifier mapping path metadata (recorded only; not opened by this task)', nil
@@ -434,7 +434,7 @@ module Workspace
   input :type, :string, 'TSV type', nil
   input :cast, :string, 'to_i or to_f', nil
   input :column, :string, 'Value field name, the exact current key field label, or the reserved alias "key"; prefix with @ to select a value field literally named "key"', nil
-  input :merge, :string, 'Duplicate-key merge', nil
+  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
   input :one2one, :boolean, 'Use Scout one2one behavior', false
   input :field, :string, 'Scout convenience field option', nil
   task tsv_query: :json do |file, keys, key_field, fields, type, cast, column, merge, one2one, field|
@@ -607,7 +607,7 @@ module Workspace
   input :sep, :string, 'Column separator', "\t"
   input :sep2, :string, 'Multi-value separator', '|'
   input :header_hash, :string, 'Header marker', '#'
-  input :merge, :string, 'Duplicate-key merge: true, false, concat', nil
+  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
   input :one2one, :boolean, 'Use Scout one2one behavior', false
   extension :tsv
   task tsv_set_metadata: :json do |file, new_key_field, rename_fields, cast, identifiers, namespace, new_type, key_field, fields, type, sep, sep2, header_hash, merge, one2one|

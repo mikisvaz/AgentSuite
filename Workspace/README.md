@@ -6,14 +6,47 @@ Start with the [agent introduction](doc/user/README.md). For path access and job
 
 ## Tabular artifacts
 
-Scout TSVs are keyed tables: the first column is the key, the remaining columns are fields, and the column-name line starts with `#`, optionally preceded by `#:` metadata. Multi-valued fields use `|` as the default sub-value separator. When producing TSV artifacts for Scout, use its native format rather than an unmodified CSV/TSV export. The `workspace-tsv` skill describes creation, interpretation and manipulation of these files.
+Scout TSVs are keyed tables: the first column is the key, the remaining columns
+are fields, and the column-name line starts with `#`, optionally preceded by a
+line starting with `#:` containing metadata. Multi-valued fields use `|` as the
+default sub-value separator. When producing TSV artifacts for Scout, use its
+native format rather than an unmodified CSV/TSV export. The `workspace-tsv`
+skill describes creation, interpretation and manipulation of these files.
+
+The `python` tool adds the `scout` python library to the `PYTHONPATH`. This
+library, defined in `scout-rig`, has some useful helpers to read and write TSV
+files in python, among other things. The skill `workspace-tsv` contains details
+on loading TSV files from python.
+
+Reading: 
+
+```python
+import scout
+df = scout.tsv("expression.tsv")
+```
+
+Writing: 
+```python
+df = pd.DataFrame({
+    "Gene": ["TP53", "MYC", "CDK1"],
+    "Score": [2.4, -1.8, 3.1]
+}).set_index("Gene")
+
+scout.save_tsv(
+    "scores.tsv",
+    df,
+    metadata={"type": "list", "cast": "to_f"}
+)
+```
 
 # Tasks
 
-## sandbox_paths
-Show the filesystem grants and planned bwrap mounts for this Workspace invocation.
+## `sandbox_paths` 
+Inspect sandbox filesystem grants and execution mounts, or diagnose access to a specific path.
 
-Takes no inputs. In the JSON result, `writable` entries permit reads and writes, and `readable` lists additional read grants. Compare the grant's `path`, `origin` and `realpath` with the mount's `requested_path`, `destination` and `mode`. The report also identifies the root, working directory and bwrap setting. When available, `realized_mounts` describes the reporting process.
+With no inputs, returns a compact summary of the workspace root, working directory and grant counts. When diagnosing an access failure, supply `path` to check read/write authorization and relevant mount candidates.
+
+Use `detail: grants`, `mounts` or `realized` to inspect the corresponding inventory. Narrow results with a literal substring `filter` and paginate using `limit` and `offset`. Prefer targeted diagnostics over broad inventory inspection. The base mount plan does not include command-specific runtime mounts.
 
 ## pwd
 Return the Workspace process's working directory spelling.

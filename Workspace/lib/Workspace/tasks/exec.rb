@@ -879,7 +879,10 @@ module Workspace
 
     base = { execution_mode: execution_mode }
     base[:cwd] = cwd if cwd
-    base[:launcher] = bwrap_argv if bwrap_argv && Log.severity <= Log::LOW
+
+    if bwrap_argv && Log.severity <= Log::LOW
+      Log.debug "Workspace launcher: #{bwrap_argv.inspect}"
+    end
 
     # WP-E, plan step 2b — correction 1: pass the REAL working directory to
     # the HOST child.  In CMD's array mode a trailing spawn-options hash
@@ -1169,8 +1172,8 @@ module Workspace
     end
   end
 
-  export_exec :bash
-  export_exec :python
+  #export_exec :bash
+  #export_exec :python
   export_exec :ruby
-  export_exec :r
+  #export_exec :r
 end
