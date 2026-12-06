@@ -1,4 +1,4 @@
-# Semantics
+Interrogate scientific entities
 
 Semantics gives Scout agents access to entities registered in the current Ruby process. ScoutCoder authors entity definitions and properties. Semantics evaluates those properties and produces a Scout job that downstream workflows can cite.
 

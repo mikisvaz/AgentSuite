@@ -16,7 +16,7 @@ module Semantics
   input :entity_type, :string, 'Entity type name (e.g. as listed by the list_entities task)', nil, required: true, nofile: true
   input :entity, :string, 'Entity identifier (e.g. a gene symbol)', nil, required: true, nofile: true
   input :property, :string, 'Property name registered on the entity type', nil, required: true, nofile: true
-  input :arguments, :text, 'Optional property arguments as a JSON object string (e.g. {"max": 2})', nil, nofile: true
+  input :property_arguments, :text, 'Optional property arguments as a JSON object string', nil, nofile: true
   task :entity_property => :json do |entity_type, entity, property, arguments|
     mod, prop = EntityQuery.resolve_property!(entity_type, property)
     args = EntityQuery.parse_arguments(arguments)

@@ -1,5 +1,13 @@
-Semantics=/$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.txt *.conf *.slim *.haml" {
+Semantics=/$PWD filter="*.rb *.md *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.txt *.conf *.slim *.haml" {
  workflow.rb
+ doc=doc{
+  user=user{
+   README.md
+  }
+  developer=developer{
+   README.md
+  }
+ }
  chats=chats filter="*"{
   implementation
 
