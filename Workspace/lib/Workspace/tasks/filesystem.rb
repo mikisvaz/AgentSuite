@@ -1,3 +1,6 @@
+require 'Workspace/mutation'
+require 'Workspace/search_scan'
+
 module Workspace
 
   def self.get_allowed_paths(type)
@@ -6,6 +9,13 @@ module Workspace
 
   @root = Dir.pwd
   singleton_class.attr_accessor :root
+
+  # One coordinate system for file tools, diagnostics and subprocesses.
+  def self.root_path
+    value = root
+    value = value.find if Path === value
+    File.expand_path(value.to_s.empty? ? Dir.pwd : value.to_s)
+  end
 
   def self.allowed_paths
     LLM::Sandbox.writable_grants(scope: 'Workspace')
@@ -23,19 +33,22 @@ module Workspace
   # (it does not expand the home directory), so '~' spellings must be
   # expanded by the caller before authorize_path to keep home grants working.
   helper :normalize do |path, type=:read|
+    raise ParameterException, 'Path is missing' if path.nil?
     path = '.' if path == '' || TrueClass === path
 
     path = path.find(:current) if Path === path && ! path.located?
     path = File.expand_path(path) if path.start_with?('~')
+    # Do not lexically collapse .. across symlinks or missing components.
+    path = File.join(Workspace.root_path, path.to_s) unless path.start_with?('/')
 
     mode = type.to_s == 'read' ? :read : :write
 
     decision = LLM::Sandbox.authorize_path(path,
-                                           root: Workspace.root.to_s,
+                                           root: Workspace.root_path,
                                            writable_paths: Workspace.allowed_paths.map(&:to_s),
                                            read_paths: Workspace.allowed_read_paths.map(&:to_s),
                                            mode: mode,
-                                           base_path: Dir.pwd)
+                                           base_path: Workspace.root_path)
 
     unless decision.allowed
       raise SandboxAccessViolation,
@@ -88,14 +101,6 @@ module Workspace
     info
   end
 
-  # One line per allowlist entry, annotated with read/write semantics, so
-  # denial messages are self-explanatory.
-  helper :describe_allowed_paths do
-    LLM::Sandbox.describe_grants(scope: 'Workspace',
-                                 root: Workspace.root.to_s,
-                                 hint: "Run task 'sandbox_paths' for details (file/dir, symlinks, mounts)")
-  end
-
   # Which allowlist source granted a given expanded path.
   helper :path_origin do |path|
     LLM::Sandbox.grant_origin(path, scope: 'Workspace', root: Workspace.root.to_s)
@@ -106,23 +111,8 @@ module Workspace
   # order as sandbox_run: bwrap_* lists, allowed lists, and always root
   # as writable. Network and runtime additions are noted as limits.
   helper :sandbox_mount_plan do
-    read_paths = Workspace.allowed_read_paths.dup
-    bwrap_read = Workspace.get_allowed_paths(:bwrap_read_paths)
-    read_paths += bwrap_read if bwrap_read && !bwrap_read.empty?
-
-    writable_paths = Workspace.allowed_paths.dup
-    bwrap_writable = Workspace.get_allowed_paths(:bwrap_paths)
-    writable_paths += bwrap_writable if bwrap_writable && !bwrap_writable.empty?
-
-    # The exec sandbox always grants write access to the workflow root.
-    root = Workspace.root
-    root = root.find if Path === root
-    writable_paths << root.to_s if root && !root.to_s.empty?
-
-    read_paths = read_paths.flatten.compact.uniq
-    writable_paths = writable_paths.flatten.compact.uniq
-
-    plan_mounts(read_paths, writable_paths)
+    base = base_sandbox_paths
+    plan_mounts(base[:read_paths], base[:writable_paths])
   end
 
   helper :realized_mounts do
@@ -395,14 +385,22 @@ module Workspace
     end.join("\n")
   end
 
-  input :path, :path, 'Writable destination path for the complete contents', nil, required: true
+  input :path, :file, 'Writable destination path for the complete contents', nil, required: true
   input :content, :text, 'Content to write into the file', nil, required: true
   task :write => :string do |file,content|
-    raise ParameterException, "File is nil or empty: #{file}" if file.nil? || file.to_s.empty?
-    file = normalize file, :write
-    raise ParameterException, "File is a directory: #{file}" if Open.directory?(file)
-    Open.write file, content
-    "success writing to #{file}"
+    WorkspaceMutation.synchronize do
+      raise ParameterException, "File is nil or empty: #{file}" if file.nil? || file.to_s.empty?
+      file = normalize file, :write
+      raise ParameterException, "File is a directory: #{file}" if Open.directory?(file)
+      if file.to_s.match?(/\.(?:gz|bgz|bz2|xz|zip)\z/i) || (File.exist?(file) && Open.compressed?(file))
+        Open.write file, content
+      elsif File.exist?(file)
+        WorkspaceMutation.replace_file(file, content.to_s)
+      else
+        WorkspaceMutation.create_file(file, content.to_s)
+      end
+      "success writing to #{file}"
+    end
   end
 
   # Trim an incomplete trailing UTF-8 character off a byte window so the
@@ -443,7 +441,7 @@ module Workspace
     [(offset + boundary), bytes.byteslice(boundary, bytes.bytesize - boundary) || +''.b]
   end
 
-  input :path, :path, 'Path to the file to read', nil, required: true
+  input :path, :file, 'Path to the file to read', nil, required: true
   input :limit, :integer, 'Maximum number of lines to return from chosen end of the file. Defaults to 100 lines; negative or zero values are rejected (zero is not an unlimited escape — use read_window or list fewer lines).'
   input :chars, :integer, 'Character window from the selected end, applied after line selection, also enforced under the 16 KiB inline byte ceiling.'
   input :file_end, :select, 'Side of file to read', :head, select_options: %w(head tail)
@@ -532,7 +530,8 @@ module Workspace
         byte_size: tail_capped ? nil : text.bytesize,
         inline_byte_ceiling: READ_INLINE_BYTE_CEILING,
         byte_offset: sel_offset || 0,
-        note: "Selected text exceeds the #{READ_INLINE_BYTE_CEILING}-byte inline ceiling. byte_offset is the true offset of the first byte of the selected content — a file byte offset (a decompressed-stream offset for compressed inputs); call read_window with it and max_bytes to page through the file from there."
+        offset_coordinate: Open.compressed?(file) ? 'decompressed_stream' : 'file_bytes',
+        note: Open.compressed?(file) ? 'Selected decompressed text exceeds the inline ceiling. Use smaller line selections or decompress to a writable file before byte paging.' : 'Selected text exceeds the inline ceiling. Call read_window with byte_offset and max_bytes to page through the file.'
       }.to_json
     end
 
@@ -554,7 +553,7 @@ module Workspace
   # offsets too, but the window bytes are read straight from the file at
   # that offset. Distinct result shape (JSON object) so truncation
   # metadata never lives inside literal text.
-  input :path, :path, 'Path to the file to read a byte window of', nil, required: true
+  input :path, :file, 'Path to the file to read a byte window of', nil, required: true
   input :byte_offset, :integer, 'Byte offset to start the window at', 0
   input :max_bytes, :integer, 'Maximum bytes to return in this window (clamped to the 16 KiB inline ceiling)', READ_INLINE_BYTE_CEILING
   task :read_window => :json do |path, byte_offset, max_bytes|
@@ -570,6 +569,8 @@ module Workspace
     raise ParameterException, "File not found #{path}" unless Open.exists?(path)
     raise ParameterException, 'File is really a directory, can not read' if Open.directory?(path)
 
+    raise ParameterException, 'read_window supports uncompressed text only; use read line selections or decompress first' if Open.compressed?(path)
+    raise ParameterException, 'read_window requires a regular text file' unless File.file?(path)
     size = File.size(path)
     raise ParameterException, "byte_offset #{byte_offset} past end of file (size #{size})" if byte_offset >= size
 
@@ -592,10 +593,13 @@ module Workspace
     data = utf8_align_end(data)
     byte_offset, data = utf8_align_start(byte_offset, data) if byte_offset > 0
     clipped = more_after && byte_offset + data.bytesize < size
+    raise ParameterException, 'Window too small for the next UTF-8 character; use max_bytes of at least 4' if data.empty? && clipped
+    raise ParameterException, 'read_window requires UTF-8 text' unless data.dup.force_encoding(Encoding::UTF_8).valid_encoding?
 
     {
       path: path.to_s,
       byte_offset: byte_offset,
+      offset_coordinate: 'file_bytes',
       bytes: data.bytesize,
       text: data.force_encoding(Encoding::UTF_8),
       truncated: clipped,
@@ -605,8 +609,8 @@ module Workspace
     raise ParameterException, "Could not read file: #{$!.message}"
   end
 
-  input :directory, :path, 'Readable directory path to enumerate', nil, required: true
-  input :recursive, :boolean, 'List recursively', true
+  input :directory, :file, 'Readable directory path to enumerate', nil, required: true
+  input :recursive, :boolean, 'List recursively (default immediate children)', false
   input :stats, :boolean, 'Request size and modification time for listed files', false
   task :list_directory => :json do |directory,recursive,stats|
     raise ParameterException, "Directory is a regular expression" if Regexp === directory
@@ -632,6 +636,7 @@ module Workspace
     if stats
       info[:stats] = {}
       info[:files].each do |sf|
+        normalize(sf, :read)
         raise ParameterException, "File not found: #{sf}" unless Open.exists?(sf)
         info[:stats][sf] = {
           size: Open.size(sf),
@@ -646,12 +651,12 @@ module Workspace
   # Bounded page over the same enumeration, for callers that must not
   # load a whole tree. Returns the same files/directories/stats shape as
   # list_directory plus explicit paging fields.
-  input :directory, :path, 'Readable directory path to enumerate', nil, required: true
-  input :recursive, :boolean, 'List recursively', true
+  input :directory, :file, 'Readable directory to enumerate (default workspace root)', '.'
+  input :recursive, :boolean, 'List recursively (default immediate children)', false
   input :stats, :boolean, 'Request size and modification time for listed entries on this page', false
   input :relative, :boolean, 'Return entry names relative to the listed directory (which is then included once as root) instead of absolute paths; default false keeps absolute paths', false
   input :page, :integer, '1-based page number', 1
-  input :page_size, :integer, 'Entries per page; 0 or empty means all entries (migration path to the full-array behavior of list_directory)'
+  input :page_size, :integer, 'Entries per page (default 100); 0 requests all entries explicitly', 100
   task :list_directory_page => :json do |directory, recursive, stats, relative, page, page_size|
     raise ParameterException, "Directory is a regular expression" if Regexp === directory
     directory = normalize directory
@@ -660,7 +665,7 @@ module Workspace
 
     page = (page || 1).to_i
     raise ParameterException, "Wrong page: #{Log.fingerprint page}" if page < 1
-    page_size = page_size.nil? || page_size.to_s.empty? ? nil : page_size.to_i
+    page_size = page_size.nil? || page_size.to_s.empty? ? 100 : page_size.to_i
     raise ParameterException, "Wrong page_size: #{Log.fingerprint page_size}" if page_size && page_size < 0
     page_size = nil if page_size && page_size == 0
 
@@ -677,13 +682,19 @@ module Workspace
     seen = 0
     kept = 0
     stopped = false
+    skipped = []
+    skipped_count = 0
     first = page_size ? (page - 1) * page_size + 1 : 1
     last = page_size ? page * page_size : nil
 
     collect = lambda do |dir, depth|
       names = begin
+                normalize(dir, :read)
                 Dir.children(dir).sort
-              rescue SystemCallError
+              rescue SystemCallError, SandboxAccessViolation => e
+                raise if depth.zero?
+                skipped_count += 1
+                skipped << {path: dir, reason: e.class.name} if skipped.length < 10
                 []
               end
       names.each do |name|
@@ -702,7 +713,14 @@ module Workspace
           end
           kept += 1
         end
-        collect.call(full, depth + 1) if is_dir && recursive && depth < 1_000
+        if is_dir && recursive
+          if depth < 1_000
+            collect.call(full, depth + 1)
+          else
+            skipped_count += 1
+            skipped << {path: full, reason: 'depth_limit'} if skipped.length < 10
+          end
+        end
         break if stopped
       end
       nil
@@ -714,6 +732,10 @@ module Workspace
     info[:entries_on_page] = kept
     info[:total_entries] = seen
     info[:more] = page_size ? stopped : false
+    info[:complete] = !stopped && skipped_count.zero?
+    info[:total_entries_exact] = info[:complete]
+    info[:skipped_directories] = skipped_count
+    info[:skipped] = skipped unless skipped.empty?
 
     if stats
       root = directory == '/' ? '/' : directory.chomp('/')
@@ -722,11 +744,13 @@ module Workspace
         # In relative mode stats are keyed by the same relative spelling
         # as the files/directories entries, so a caller can join entry
         # and stats without re-deriving paths.
-        key = relative ? sf.sub(%r{\A#{Regexp.escape(root)}/}, '') : sf
-        info[:stats][key] = {
-          size: Open.size(sf),
-          mtime: Open.mtime(sf)
-        }
+        key = relative ? sf.delete_prefix(root == '/' ? '/' : root + '/') : sf
+        begin
+          normalize(sf, :read)
+          info[:stats][key] = {size: Open.size(sf), mtime: Open.mtime(sf)}
+        rescue SystemCallError, SandboxAccessViolation => e
+          info[:stats][key] = {error: e.class.name}
+        end
       end
     end
 
@@ -741,7 +765,7 @@ module Workspace
     # callers.
     if relative
       root = directory == '/' ? '/' : directory.chomp('/')
-      rebase = ->(p) { p.sub(%r{\A#{Regexp.escape(root)}/}, '') }
+      rebase = ->(p) { p.delete_prefix(root == '/' ? '/' : root + '/') }
       info[:files] = info[:files].collect(&rebase)
       info[:directories] = info[:directories].collect(&rebase)
       info[:root] = root
@@ -750,7 +774,7 @@ module Workspace
     info
   end
 
-  input :file, :path, 'Readable file or directory path', nil, required: true
+  input :file, :file, 'Readable file or directory path', nil, required: true
   input :count_lines, :boolean, 'Count lines exactly (a full-content pass); default false returns cheap metadata with binary sampling', false
   task :file_stats => :json do |file, count_lines|
     file = normalize file
@@ -814,7 +838,7 @@ module Workspace
 
     limit = [limit, 50].min
 
-    root = Workspace.root.to_s
+    root = Workspace.root_path
 
     writable_paths = Workspace.allowed_paths.map(&:to_s)
     readable_paths = Workspace.allowed_read_paths.map(&:to_s)
@@ -833,8 +857,11 @@ module Workspace
 
     result = {
       root: root,
-      pwd: ENV['PWD'] || Dir.pwd,
-      pwd_realpath: File.realpath(Dir.pwd),
+      pwd: root,
+      process_pwd: Dir.pwd,
+      execution_policy: sandbox_execution_policy,
+      pwd_realpath: File.realpath(root),
+      process_pwd_realpath: File.realpath(Dir.pwd),
       bwrap: bwrap.nil? ? nil : bwrap.to_s,
       detail: detail,
       writable_count: writable.length,
@@ -904,7 +931,7 @@ module Workspace
           writable_paths: writable_paths,
           read_paths: readable_paths,
           mode: mode,
-          base_path: Dir.pwd
+          base_path: Workspace.root_path
         )
 
         decisions[mode] = {
@@ -919,7 +946,7 @@ module Workspace
         end
       end
 
-      expanded = File.expand_path(spelling, Dir.pwd)
+      expanded = File.expand_path(spelling, Workspace.root_path)
 
       # Match mount destinations rather than canonical host sources.
       # These can differ, particularly when symlinks are involved.
@@ -1029,43 +1056,47 @@ module Workspace
 
 
   task :pwd => :string do
-    ENV['PWD'] || Dir.pwd
+    Workspace.root_path
   end
 
   # Delete task
-  input :file, :path, 'File or directory to delete', nil, required: true
+  input :file, :file, 'File or directory to delete', nil, required: true
   task :delete => :string do |file|
-    file = normalize file, :write
-    raise ParameterException, "File not found: #{file}" unless Open.exists?(file)
-    raise ParameterException, "Root path cannot be deleted" if File.expand_path(file) == File.expand_path(Workspace.root)
+    WorkspaceMutation.synchronize do
+      file = normalize file, :write
+      raise ParameterException, "File not found: #{file}" unless Open.exists?(file)
+      raise ParameterException, "Root path cannot be deleted" if File.expand_path(file) == File.expand_path(Workspace.root)
 
-    if Open.directory?(file)
-      Open.rm_rf(file)
-      "deleted directory #{file}"
-    else
-      Open.rm(file)
-      "deleted file #{file}"
+      if Open.directory?(file)
+        Open.rm_rf(file)
+        "deleted directory #{file}"
+      else
+        Open.rm(file)
+        "deleted file #{file}"
+      end
     end
   end
 
   # Copy task
-  input :source, :path, 'Readable source path', nil, required: true
+  input :source, :file, 'Readable source path', nil, required: true
   input :target, :path, 'Writable destination path', nil, required: true
   task :copy => :string do |source,target|
-    source = normalize source, :read
-    target = normalize target, :write
-    raise ParameterException, "Source file not found: #{source}" unless Open.exists?(source)
-    # Equivalent identities, not string spellings: same inode (samefile)
-    # or a symlink to the same content counts as the same file.
-    same = begin
-             File.identical?(source, target)
-           rescue StandardError
-             source.to_s == target.to_s
-           end
-    raise ParameterException, "Source file same as target file #{source}" if same
-    raise ParameterException, "Root path cannot be overwritten by copy" if File.expand_path(target) == File.expand_path(Workspace.root)
+    WorkspaceMutation.synchronize do
+      source = normalize source, :read
+      target = normalize target, :write
+      raise ParameterException, "Source file not found: #{source}" unless Open.exists?(source)
+      # Equivalent identities, not string spellings: same inode (samefile)
+      # or a symlink to the same content counts as the same file.
+      same = begin
+               File.identical?(source, target)
+             rescue StandardError
+               source.to_s == target.to_s
+             end
+      raise ParameterException, "Source file same as target file #{source}" if same
+      raise ParameterException, "Root path cannot be overwritten by copy" if File.expand_path(target) == File.expand_path(Workspace.root)
 
-    Open.cp source, target
+      Open.cp source, target
+    end
   end
 
   # ---------------------------------------------------------------------
@@ -1165,9 +1196,11 @@ module Workspace
     until stack.empty?
       current = stack.pop
       names = begin
+                normalize(current, :read)
                 Dir.children(current).sort
-              rescue SystemCallError
+              rescue SystemCallError, SandboxAccessViolation
                 stats[:skipped_directories] += 1
+                stats[:unreadable_directories] += 1
                 next
               end
       names.each do |name|
@@ -1189,7 +1222,7 @@ module Workspace
     end
   end
 
-  helper :search_run do |path, query, max_results, max_files, glob: nil, filenames_only: false, detail: false|
+  helper :search_run do |path, query, max_results, max_files, glob: nil, filenames_only: false, detail: false, mode: nil, scan_bytes: nil, continuation: nil|
     raise ParameterException, "Path is nil or empty" if path.nil? || path.to_s.empty?
     raise ParameterException, "Empty query string" if query.nil? || query.to_s.empty?
     path = normalize path
@@ -1215,12 +1248,26 @@ module Workspace
     raise ParameterException, "Wrong max_files: #{Log.fingerprint max_files}" if max_files < 0
 
     q = query.to_s
+    mode = mode.to_s
+    mode = filenames_only ? 'names' : 'files' if mode.empty?
+    raise ParameterException, 'Search mode must be files, occurrences or names' unless %w[files occurrences names].include?(mode)
+    filenames_only = mode == 'names'
+    scan_bytes = scan_bytes.nil? ? SEARCH_MAX_BYTES_PER_FILE : scan_bytes.to_i
+    raise ParameterException, 'scan_bytes must be 1..67108864' unless scan_bytes.between?(1, 64 * 1024 * 1024)
+    if continuation && !continuation.to_s.empty? && (!single_file || filenames_only)
+      raise ParameterException, 'Search continuation is only supported for a single text file'
+    end
+    if (mode == 'occurrences' || (continuation && !continuation.to_s.empty?)) && (q.include?("\n") || q.bytesize > WorkspaceSearchScan::MAX_QUERY)
+      raise ParameterException, 'Occurrence search requires a query of at most 4096 bytes on one line'
+    end
     glob = glob.nil? || glob.to_s.empty? ? nil : glob.to_s
 
     matches = []
-    stats = {scanned_files: 0, skipped_directories: 0, skipped_files: 0, examined: 0}
+    stats = {scanned_files: 0, skipped_directories: 0, unreadable_directories: 0, skipped_files: 0, examined: 0}
     truncated_reasons = []
     exhausted_files = false
+    next_continuation = nil
+    scanned_bytes = 0
 
     # AUTHORIZATION FIRST: normalize(full, :read) is called BEFORE any
     # content access. A denied candidate is never opened — not by
@@ -1266,6 +1313,7 @@ module Workspace
         next if glob && !search_glob_match?(full, path, glob)
         stats[:examined] += 1
         next unless File.basename(full).include?(q)
+        next unless authorize_candidate.call(full)
         matches << {path: search_relative(full, path), kind: :filename, line: nil, snippet: nil}
       end
     else
@@ -1289,9 +1337,13 @@ module Workspace
                  File.size(authorize)
                rescue SystemCallError
                  stats[:skipped_files] += 1
+                 truncated_reasons << :unreadable_file
                  next
                end
-        if size > SEARCH_MAX_BYTES_PER_FILE
+        use_bounded_scan = (mode == 'occurrences' || (detail && single_file)) && !q.include?("\n") && q.bytesize <= WorkspaceSearchScan::MAX_QUERY
+        # Explicit single-file searches scan a bounded range even for a
+        # large file. Directory searches retain the conservative size gate.
+        if size > SEARCH_MAX_BYTES_PER_FILE && !(single_file && use_bounded_scan)
           stats[:skipped_files] += 1
           truncated_reasons << :oversize
           next
@@ -1301,13 +1353,36 @@ module Workspace
         begin
           if file_looks_binary?(authorize)
             stats[:skipped_files] += 1
+            truncated_reasons << :binary_or_compressed
             next
           end
         rescue SystemCallError
           stats[:skipped_files] += 1
+          truncated_reasons << :unreadable_file
           next
         end
         stats[:scanned_files] += 1
+        if use_bounded_scan
+          begin
+            limit = mode == 'files' ? 1 : (max_results > 0 ? max_results - matches.length : 1000)
+            result = WorkspaceSearchScan.scan(authorize, q, max_bytes: scan_bytes,
+                      max_results: limit, continuation: continuation)
+            scanned_bytes += result[:bytes_scanned]
+            result[:matches].each { |m| matches << m.merge(path: search_relative(full, path), kind: :content) }
+            # File mode only needs one representative hit; do not imply
+            # that the rest of that file is needed to decide membership.
+            if !result[:complete] && !(mode == 'files' && !result[:matches].empty?)
+              truncated_reasons << result[:reason]
+              next_continuation = result[:continuation] if single_file
+            end
+          rescue ArgumentError => e
+            raise ParameterException, e.message
+          rescue SystemCallError, EOFError
+            stats[:skipped_files] += 1
+            truncated_reasons << :unreadable_file
+          end
+          next
+        end
         found = nil
         begin
           Open.open(authorize) do |io|
@@ -1315,6 +1390,7 @@ module Workspace
           end
         rescue SystemCallError, EOFError
           stats[:skipped_files] += 1
+          truncated_reasons << :unreadable_file
           next
         end
         if found == :budget_exhausted
@@ -1327,14 +1403,19 @@ module Workspace
           path: search_relative(full, path),
           kind: :content,
           line: line,
-          snippet: snippet.to_s.force_encoding(Encoding::UTF_8),
+          snippet: snippet.to_s.force_encoding(Encoding::UTF_8).scrub,
         }
       end
     end
 
+    truncated_reasons << :unreadable_directory if stats[:unreadable_directories] > 0
+    truncated_reasons << :max_results if max_results > 0 && matches.length >= max_results
     {
       path: path.to_s,
       query: q,
+      mode: mode,
+      continuation: next_continuation,
+      bytes_scanned_by_range_scanner: scanned_bytes,
       matches: matches,
       match_count: matches.length,
       scanned_files: stats[:scanned_files],
@@ -1348,7 +1429,7 @@ module Workspace
   end
 
   # Array of relative paths — the shape existing callers already use.
-  input :path, :path, 'Root directory, or a single readable regular file, to search; a file root reports match paths as the file basename', nil, required: true
+  input :path, :file, 'Root directory, or a single readable regular file, to search; a file root reports match paths as the file basename', nil, required: true
   input :query, :string, 'Literal string to search for in file contents (never interpreted as a regular expression)', nil, required: true
   input :max_results, :integer, 'Maximum number of results to return', SEARCH_DEFAULT_MAX_RESULTS
   input :max_files, :integer, 'Maximum candidate files to examine AFTER filtering directories and ignored paths (default 200)', SEARCH_DEFAULT_MAX_FILES
@@ -1356,15 +1437,18 @@ module Workspace
     search_run(path, query, max_results, max_files)[:matches].collect { |m| m[:path] }
   end
 
-  input :path, :path, 'Root directory, or a single readable regular file, to search; a file root reports match paths as the file basename', nil, required: true
+  input :path, :file, 'Directory or single readable file (default workspace root); match paths relative to search root', '.'
   input :query, :string, 'Literal string to search for (never a regular expression)', nil, required: true
   input :glob, :string, 'Optional relative path glob (File.fnmatch semantics against paths relative to the search root) restricting candidates'
   input :filenames_only, :boolean, 'Match the query against file names instead of contents', false
   input :max_results, :integer, 'Maximum number of results to return', SEARCH_DEFAULT_MAX_RESULTS
   input :max_files, :integer, 'Maximum candidate files to examine AFTER filtering directories and ignored paths (default 200)', SEARCH_DEFAULT_MAX_FILES
-  task :search_details => :json do |path, query, glob, filenames_only, max_results, max_files|
+  input :mode, :select, 'files: one hit per file; occurrences: one hit per matching line; names: file names', nil, select_options: %w(files occurrences names)
+  input :scan_bytes, :integer, 'Byte budget for a single-file or occurrence scan (default 8 MiB, max 64 MiB)', nil
+  input :continuation, :text, 'Continuation from a previous incomplete single-file search; same file and query'
+  task :search_details => :json do |path, query, glob, filenames_only, max_results, max_files, mode, scan_bytes, continuation|
     search_run(path, query, max_results, max_files,
-               glob: glob, filenames_only: filenames_only, detail: true)
+               glob: glob, filenames_only: filenames_only, detail: true, mode: mode, scan_bytes: scan_bytes, continuation: continuation)
   end
 
   # Step 8 export dedup: the full superset export only. The former

@@ -1,27 +1,40 @@
 require 'scout/llm/text_edit'
+require 'Workspace/mutation'
+require 'json'
 
 module Workspace
-  input :path, :path, 'File to mutate', nil, required: true
-  input :operation, :select, 'Mutation operation', nil, required: true, select_options: %w(replace insert delete)
-  input :selector, :text, 'Exact text to find', nil, required: true
-  input :replacement, :text, 'Replacement or inserted content', nil, required: true
-  input :expect_matches, :integer, 'Required exact number of selector matches', nil, required: true
+  input :path, :file, 'Existing file to edit', nil, required: true
+  input :operation, :select, 'Single edit: replace, delete, insert_before or insert_after (insert is legacy insert_after); exact bytes, no automatic newline', :replace, select_options: %w(replace insert_before insert_after delete insert)
+  input :selector, :text, 'Exact nonempty literal text (single edit)'
+  input :replacement, :text, 'Replacement or inserted bytes; omit for delete'
+  input :expect_matches, :integer, 'Required exact number of selector matches (default 1)', 1
   input :expected_hash, :string, 'Optional SHA-256 hash of the original file'
+  input :edits, :text, 'Optional JSON array of ordered edit objects: literal operation/selector/replacement/expect_matches, or replace_section/section (heading path array)/replacement; instead of single-edit inputs'
   extension :json
-  task :precise_edit => :json do |path, operation, selector, replacement, expect_matches, expected_hash|
-    file = normalize(path, :write)
-    raise ParameterException, "File not found: #{file}" unless Open.exists?(file)
-    raise ParameterException, "File is a directory: #{file}" if Open.directory?(file)
-
-    original = Open.read(file)
-    begin
-      updated, result = ScoutTextEdit.apply(original, operation: operation, selector: selector,
-        replacement: replacement.to_s, expect_matches: expect_matches, expected_hash: expected_hash)
-    rescue ArgumentError => e
-      raise ParameterException, e.message
+  task :precise_edit => :json do |path, operation, selector, replacement, expect_matches, expected_hash, edits|
+    WorkspaceMutation.synchronize do
+      file = normalize(path, :write)
+      raise ParameterException, "File not found: #{file}" unless File.exist?(file)
+      raise ParameterException, "Not a regular file: #{file}" unless File.file?(file)
+      raise ParameterException, 'precise_edit requires uncompressed text; decompress or use a script' if Open.compressed?(file)
+      original = File.binread(file)
+      begin
+        if edits && !edits.to_s.empty?
+          raise ArgumentError, 'Use edits or single-edit inputs, not both' if (operation && !operation.to_s.empty?) || (selector && !selector.to_s.empty?)
+          updated, result = ScoutTextEdit.apply_batch(original, edits: JSON.parse(edits), expected_hash: expected_hash)
+        else
+          updated, result = ScoutTextEdit.apply(original, operation: operation, selector: selector,
+            replacement: replacement.to_s, expect_matches: expect_matches || 1, expected_hash: expected_hash)
+        end
+      rescue ArgumentError, JSON::ParserError => e
+        raise ParameterException, e.message
+      end
+      if result[:verification][:changed]
+        WorkspaceMutation.replace_file(file, updated)
+        result[:change_preview] = ScoutTextEdit.change_preview(original, updated)
+      end
+      result.merge(resolved_path: file, existence: true)
     end
-    Open.write(file, updated) if result[:verification][:changed]
-    result.merge(resolved_path: file, existence: true)
   end
 
   export_exec :precise_edit

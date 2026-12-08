@@ -5,13 +5,7 @@ description: "Choose a Workspace task for reading, writing, searching or editing
 
 # Workspace file operations
 
-Use `list_directory` for discovery (or `list_directory_page` for a bounded,
-deterministic page with a `more` flag), `read` for contents, and `search` for
-literal path matches — `search_details` when you need line numbers, snippets,
-scanned/skipped counts or an explicit truncation reason. Use `write` for
-complete contents, `precise_edit` for an exact count-checked change, and
-`patch` for diffs against the workflow root. Use the registered ScoutCoder Path
-kind for a managed development resource.
+Use `list_directory_page` for bounded discovery (immediate children, 100 entries by default), `search_details` for literal file/occurrence/name search and `read` for contents. Ordinary relative paths use the workspace root returned by `pwd`. Use `write` for complete contents; `precise_edit` for exact changes (`replace`, `insert_before`, `insert_after`, `delete`, default one match, no implicit newline), or an ordered JSON `edits` batch. Prefer `patch(format: "unified")` for a standard unified text diff. The legacy `auto` patch format is retained for compatibility. Use the registered ScoutCoder Path kind for a managed development resource.
 
 ```json
 {"path": "doc/user/README.md", "limit": 20}
@@ -47,7 +41,7 @@ Bounded by design, so results are never silently truncated or clipped:
 - `read` defaults to 100 lines with a 16 KiB inline ceiling. Omitting both
   limits does NOT fetch an unlimited file; an oversized selection returns a
   structured envelope (reason/offset/ceiling) and `read_window` continues by
-  byte offset. Negative AND zero `limit`/`chars` are rejected — zero is not an
+  physical byte offset for uncompressed UTF-8 text. Negative AND zero `limit`/`chars` are rejected — zero is not an
   unlimited escape.
 - Queries are literal: a search query is never a regular expression; regexp
   punctuation must match itself. Compressed files are skipped. A scan that
@@ -67,3 +61,5 @@ spelling depends on the mount plan.
 See [Sandbox and outputs](../../doc/user/SandboxAndOutputs.md) for the
 diagnostic sequence and the difference between an input path, a task result
 and a script output.
+
+See the [Operational contract](../../doc/user/OperationalContract.md) for batch editing, Markdown section selectors, large-file search continuation and mutation guarantees.

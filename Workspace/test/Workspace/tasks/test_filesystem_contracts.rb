@@ -666,12 +666,13 @@ class TestWorkspaceFilesystemContracts < Test::Unit::TestCase
     assert_equal [], d[:matches]
     assert_equal 0, d[:scanned_files]
     assert_equal 1, d[:skipped_files]
-    # Oversize root: the skip is DISCLOSED, never a complete negative.
+    # Explicit large file roots now return a bounded scan and continuation.
     d2 = run_task_raw(:search_details, {path: File.join(OVERSIZE_TREE, 'huge.txt'), query: 'NEEDLE-NEVER-IN-FILE'})
     assert_equal 0, d2[:match_count]
-    assert_equal 1, d2[:skipped_files]
-    assert d2[:truncated], 'an oversize skip must never look complete'
-    assert_include d2[:truncated_reasons], :oversize, d2.inspect
+    assert_equal 0, d2[:skipped_files]
+    assert d2[:truncated], 'a bounded scan must never look complete'
+    assert_include d2[:truncated_reasons], :max_bytes_per_file, d2.inspect
+    assert_not_nil d2[:continuation]
   end
 
   def test_search_single_file_root_literal_regexp_punctuation

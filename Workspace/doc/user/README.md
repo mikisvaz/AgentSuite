@@ -1,10 +1,12 @@
 # Using Workspace
 
+Read the [operational contract](OperationalContract.md) for the preferred tool surface and migration details.
+
 Workspace handles ordinary files, command execution and Scout TSV tables. The workflow root and Scout-AI's read/write grants are available to the file tools. Additional read grants let you inspect inputs outside the project. The same grants feed the bwrap mounts used for commands.
 
 | What you need | First call |
 | --- | --- |
-| Inspect a directory or file | Call `list_directory` with `directory` and `recursive: false`, then pass a returned file path to `read`. |
+| Inspect a directory or file | Call `list_directory_page` with `directory` (default immediate children, 100 entries), then pass a returned file path to `read`. |
 | Create or edit text | Use `write` for complete contents, `precise_edit` for an exact selector with a known match count, or `patch` for a multi-hunk diff. ScoutCoder manages registered development resources through its Path kinds. |
 | Run a command or script | Pass a command as `cmd` to `bash`, or pass `code` or a script `file` to `python`, `ruby` or `r`. Inspect `exit_status`, `stdout`/`stderr`, and `failure_kind` when a failure is classified. |
 | Inspect or query a table | Call `tsv_info` with just `file` to inspect its fields. Use `tsv_read` to normalize a source or `tsv_query` to retrieve exact keys. |

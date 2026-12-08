@@ -311,6 +311,16 @@ module Workspace
     nil
   end
 
+  # Deployment policy, never a tool-call parameter. Preferred preserves the
+  # historic fallback if bwrap is absent; a failed sandbox run never retries
+  # on the host. Required refuses absence; host deliberately skips bwrap.
+  helper :sandbox_execution_policy do
+    policy = config(:execution_policy, :sandbox, :Workspace, :workspace,
+                    env: 'WORKSPACE_EXECUTION_POLICY', default: 'preferred').to_s
+    raise ParameterException, 'Workspace execution policy must be required, preferred or host' unless %w[required preferred host].include?(policy)
+    policy
+  end
+
   # ===========================================================================
   # Error-stream condensing — keep failures succinct and root-cause first.
   #
@@ -533,7 +543,7 @@ module Workspace
     begin
       dir = respond_to?(:files_dir) ? files_dir : nil
       return nil unless dir
-      dir = dir.to_s
+      dir = File.absolute_path(dir.to_s)
       FileUtils.mkdir_p(dir) unless Open.exists?(dir)
       return nil unless Open.exists?(dir)
       path = File.join(dir, "#{label}.log")
@@ -547,9 +557,9 @@ module Workspace
       begin
         LLM::Sandbox.allow_read_path(dir)
         LLM::Sandbox.allow_read_path(path)
-      rescue
-        # Grant registration is best-effort: without it the artifact still
-        # exists on disk; the caller simply sees a read violation.
+      rescue StandardError
+        # Do not advertise a path whose read grant could not be registered.
+        return nil
       end
       path
     rescue
@@ -577,11 +587,13 @@ module Workspace
     result[:failure_kind] = failure_kind if failure_kind
     if bounded_out != raw_out
       path = persist_full_stream(raw_out, 'stdout_full')
-      result[:stdout_full] = path if path
+      result[:stdout_truncated] = true
+      path ? result[:stdout_full] = path : result[:stdout_full_unavailable] = true
     end
     if bounded_err != raw_err
       path = persist_full_stream(raw_err)
-      result[:stderr_full] = path if path
+      result[:stderr_truncated] = true
+      path ? result[:stderr_full] = path : result[:stderr_full_unavailable] = true
     end
     result
   end
@@ -670,9 +682,7 @@ module Workspace
 
     # The exec sandbox always grants write access to the workflow root.
     begin
-      root = Workspace.root
-      root = root.find if Path === root
-      writable_paths << root.to_s if root && ! root.to_s.empty?
+      writable_paths << Workspace.root_path
     rescue
     end
 
@@ -690,7 +700,8 @@ module Workspace
   # when bwrap is not available.
   # ===========================================================================
   helper :sandbox_run do |executable, argv, options = {}, writable_paths_extra = []|
-    bwrap = find_bwrap
+    policy = sandbox_execution_policy
+    bwrap = policy == 'host' ? nil : find_bwrap
 
     timeout = options[:timeout]
     timeout = config(:timeout, :sandbox, :Workspace, :workspace, env: 'SANDBOX_TIMEOUT,TIMEOUT', default: 3600 ) if timeout.nil?
@@ -717,19 +728,17 @@ module Workspace
     writable_paths += Array(writable_paths_extra).flatten.compact.uniq
 
     # Root is already in the base plan; keep resolving root_dir for cwd.
-    root_dir = begin
-                 r = Workspace.root
-                 r = r.find if Path === r
-                 r.to_s
-               rescue
-                 nil
-               end
+    root_dir = Workspace.root_path
     writable_paths << root_dir if root_dir && !root_dir.to_s.empty?
 
     writable_paths.uniq!
     read_paths.uniq!
 
     use_bwrap = bwrap && !bwrap.to_s.empty? && bwrap.to_s != 'false' && bwrap.to_s != 'none'
+
+    if !use_bwrap && policy == 'required'
+      return failure_result(-1, '', 'Bubblewrap is unavailable; sandbox execution is required.', base: {execution_mode: 'not_started', cwd: root_dir}, failure_kind: :sandbox_setup)
+    end
 
     use_network = config(:use_network, :sandbox, :bwrap, default: 'true') == 'true'
     
@@ -808,11 +817,7 @@ module Workspace
       # still happens); the only new behavior is TRUTHFUL REPORTING of the
       # mode in the result so callers can distinguish it from a sandboxed
       # run (plan step 8: execution_mode reporting).
-      if defined?(Log)
-        Log.warn 'bwrap not found — running unsandboxed'
-      else
-        warn 'bwrap not found — running unsandboxed'
-      end
+      Log.warn 'bwrap not found — running unsandboxed' if policy == 'preferred' && defined?(Log)
 
       full_argv = [executable.to_s] + Array(argv).map(&:to_s)
 
@@ -827,8 +832,12 @@ module Workspace
       # so any real difference stays explicit.
       host_cwd = cwd || Dir.pwd
       run_child(full_argv, cwd: host_cwd, timeout: timeout, options: options,
-                execution_mode: 'host_fallback', bwrap_argv: nil)
+                execution_mode: policy == 'host' ? 'host' : 'host_fallback', bwrap_argv: nil)
     end
+  rescue ParameterException, SandboxAccessViolation
+    raise
+  rescue StandardError => e
+    build_exception_result(e, base: {execution_mode: 'not_started', cwd: root_dir}, kind: :sandbox_setup)
   end
 
   # ===========================================================================
@@ -911,9 +920,8 @@ module Workspace
       # a plain exit-1 of some successfully started process.  The streams
       # follow the same shared rule as every other path (here: plain text,
       # nothing to truncate).
-      return base.merge(exit_status: -1, stdout: '',
-                        stderr: "Launch failed: no such executable — #{full_argv.first}",
-                        failure_kind: :launch) if io.nil?
+      return failure_result(-1, '', "Launch failed: no such executable — #{full_argv.first}",
+                            base: base, failure_kind: :launch) if io.nil?
 
       # The CMD io object is a StringIO and `io.read` DRAINS it, so keep the
       # raw text before any bounding.
@@ -1056,10 +1064,14 @@ module Workspace
   task 'bash' => :text do |cmd,timeout|
     Log.medium "Bash\n" + cmd
     cmd_json :bash, cmd, timeout: timeout
+  rescue ParameterException, SandboxAccessViolation
+    raise
+  rescue StandardError, LoadError => e
+    build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
   end
 
   input :code, :text, 'Python code to run (ignored if file provided)'
-  input :file, :path, 'File to run'
+  input :file, :file, 'File to run'
   input :timeout, :integer, 'Timeout in seconds', nil
   extension :json
   task :python => :text do |code, file,timeout|
@@ -1069,7 +1081,7 @@ module Workspace
     elsif code && !code.to_s.empty?
       tmp = file('script.py')
       tmp.write code
-      target = tmp
+      target = File.absolute_path(tmp.to_s)
     else
       raise ParameterException, 'Provide either a file or code to run'
     end
@@ -1106,13 +1118,19 @@ module Workspace
       Misc.with_env 'PYTHONPATH', python_paths.join(File::PATH_SEPARATOR) do
         cmd_json cmd_name, target, timeout: timeout
       end
-    rescue => e
-      raise ScoutException, e.message
+    rescue ParameterException, SandboxAccessViolation
+      raise
+    rescue StandardError => e
+      build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
     end
+  rescue ParameterException, SandboxAccessViolation
+    raise
+  rescue StandardError, LoadError => e
+    build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
   end
 
   input :code, :text, 'Ruby code to run (ignored if file provided)'
-  input :file, :path, 'File to run'
+  input :file, :file, 'File to run'
   input :timeout, :integer, 'Timeout in seconds', nil
   extension :json
   task :ruby => :text do |code, file,timeout|
@@ -1122,20 +1140,26 @@ module Workspace
     elsif code && !code.to_s.empty?
       tmp = file('script.rb')
       tmp.write code
-      target = tmp
+      target = File.absolute_path(tmp.to_s)
     else
       raise ParameterException, 'Provide either a file or code to run'
     end
 
     begin
       cmd_json :ruby, target, timeout: timeout
-    rescue => e
-      raise ScoutException, e.message
+    rescue ParameterException, SandboxAccessViolation
+      raise
+    rescue StandardError => e
+      build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
     end
+  rescue ParameterException, SandboxAccessViolation
+    raise
+  rescue StandardError, LoadError => e
+    build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
   end
 
   input :code, :text, 'R code to run (ignored if file provided)'
-  input :file, :path, 'File to run'
+  input :file, :file, 'File to run'
   input :timeout, :integer, 'Timeout in seconds', nil
   extension :json
   task :r => :text do |code, file,timeout|
@@ -1145,7 +1169,7 @@ module Workspace
     elsif code && !code.to_s.empty?
       tmp = file('script.R')
       tmp.write code
-      target = tmp
+      target = File.absolute_path(tmp.to_s)
     else
       raise ParameterException, 'Provide either a file or code to run'
     end
@@ -1167,9 +1191,15 @@ module Workspace
 
     begin
       cmd_json cmd_name, target, timeout: timeout
-    rescue => e
-      raise ScoutException, e.message
+    rescue ParameterException, SandboxAccessViolation
+      raise
+    rescue StandardError => e
+      build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
     end
+  rescue ParameterException, SandboxAccessViolation
+    raise
+  rescue StandardError, LoadError => e
+    build_exception_result(e, base: {execution_mode: 'not_started', cwd: Workspace.root_path}, kind: :sandbox_setup)
   end
 
   export_exec :bash

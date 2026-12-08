@@ -1,5 +1,7 @@
 Suite of sandboxed tools to work with the filesystem and execute scripts
 
+See the [operational contract](doc/user/OperationalContract.md) for preferred interfaces, defaults and compatibility details.
+
 Use Workspace to inspect project files, edit text, execute scripts, and work with Scout TSV tables. For a first call, run `sandbox_paths` with no inputs to see the workflow root, grants from Scout-AI, and the planned bwrap mounts. A directory granted outside the checkout can be a valid input or output.
 
 Start with the [agent introduction](doc/user/README.md). For path access and job results, see [Sandbox and outputs](doc/user/SandboxAndOutputs.md). For table preparation and row shapes, see [Working with TSV files](doc/user/TSV.md).
@@ -50,14 +52,12 @@ With no inputs, returns a compact summary of the workspace root, working directo
 Use `detail: grants`, `mounts` or `realized` to inspect the corresponding inventory. Narrow results with a literal substring `filter` and paginate using `limit` and `offset`. Prefer targeted diagnostics over broad inventory inspection. The base mount plan does not include command-specific runtime mounts.
 
 ## pwd
-Return the Workspace process's working directory spelling.
-
-Takes no inputs. Returns `ENV['PWD']` when set, otherwise `Dir.pwd`. Use `sandbox_paths` to distinguish this value from the configured workflow root and the physical working directory.
+Return the workspace root used by relative file paths and subprocesses. `sandbox_paths` also reports the separate workflow process cwd.
 
 ## list_directory
 List entries in a readable directory as separate file and directory arrays.
 
-Set `recursive` to false for immediate children. The default recurses using a glob that skips dotfiles. For sizes and modification times of individual files, use `file_stats`.
+Set `recursive` to false for immediate children. Immediate children are the default; set `recursive: true` explicitly. Prefer `list_directory_page` for bounded enumeration. For sizes and modification times of individual files, use `file_stats`.
 
 ## read
 Read a permitted file and return its contents as text.
@@ -71,7 +71,7 @@ Omitting both limits does not fetch an unlimited file; the defaults are 100 line
 ## list_directory_page
 List one bounded page of entries from a readable directory as JSON.
 
-Uses the same enumeration as `list_directory` and adds explicit paging fields and a `more` flag, in deterministic order. `page_size` 0 or empty means all entries, preserving the full-array behavior for migrating callers. Set `relative: true` for a compact form: the result includes the directory itself once as `root`, and `files`, `directories` and `stats` keys carry entry names relative to that root (stats are keyed by the same relative spelling); reconstruct a full path with `File.join(root, entry)`. Omitted or false keeps the absolute-path output exactly, including for programmatic callers. `total_entries` stays a lower bound when the walk stops early, and listings are computed fresh on every call.
+Uses the same enumeration as `list_directory` and adds explicit paging fields and a `more` flag, in deterministic order. `page_size` defaults to 100; explicit 0 means all entries, preserving the full-array behavior for migrating callers. Set `relative: true` for a compact form: the result includes the directory itself once as `root`, and `files`, `directories` and `stats` keys carry entry names relative to that root (stats are keyed by the same relative spelling); reconstruct a full path with `File.join(root, entry)`. Omitted or false keeps the absolute-path output exactly, including for programmatic callers. `total_entries` stays a lower bound when the walk stops early, and listings are computed fresh on every call.
 
 ## file_stats
 Return a JSON object describing a readable file or directory.
@@ -100,12 +100,12 @@ Supply the complete contents. For one exact edit to existing text use `precise_e
 ## search_details
 Search contents for a literal string and return detailed matches.
 
-Same literal matching and budgets as `search`, plus an optional relative-path `glob` restricting candidates and `filenames_only` for name matching. Returns paths with 1-based line numbers, bounded snippets, scanned/skipped counts and the truncation reason; budget exhaustion is reported as truncated, never as a complete negative. A single readable regular file may be the root: only that file is scanned, `path` identifies the supplied file, and match paths are its basename (the same relative-spelling convention the `glob` uses for a file root). A binary or oversize file root is skipped and disclosed through the skip counts and truncation reasons.
+Same literal matching and budgets as `search`, plus an optional relative-path `glob` restricting candidates and `filenames_only` for name matching. Returns paths with 1-based line numbers, bounded snippets, scanned/skipped counts and the truncation reason; budget exhaustion is reported as truncated, never as a complete negative. A single readable regular file may be the root: only that file is scanned, `path` identifies the supplied file, and match paths are its basename (the same relative-spelling convention the `glob` uses for a file root). Binary files are excluded; an explicit large text file can be scanned with a bounded `scan_bytes` and `continuation`. Use `mode: occurrences` for matching lines.
 
 ## precise_edit
 Edit exact occurrences of a text selector in a writable file and return a verification record.
 
-Choose `replace`, `insert` after each match, or `delete`. Supply the expected number of occurrences and the required replacement input (empty text for deletion). An optional SHA-256 checks the original contents before matching. Inspect `status` for `updated` or `precondition_failed`. A successful edit includes the new hash and byte sizes.
+Choose `replace`, `insert_before`, `insert_after`, or `delete`. `insert` is a compatibility alias. No implicit newlines are added. The exact match count defaults to one; use `edits` (JSON array string) for an ordered all-or-nothing batch, including Markdown heading-body edits. An optional SHA-256 checks the original contents before matching. Inspect `status` for `updated` or `precondition_failed`. A successful edit includes the new hash and byte sizes.
 
 ## copy
 Copy from a readable source to a writable destination.
@@ -120,7 +120,7 @@ Directory deletion is recursive. The task rejects the expanded workflow root as 
 ## bash
 Run a Bash command and return stdout, stderr and exit status.
 
-Supply `cmd` and optionally a timeout in seconds. With bwrap active the child starts in the workflow root. An ordinary nonzero exit returns the real exit code; the result also reports `execution_mode` (`bwrap` or `host_fallback`) and, when a run is classified as failed, an additive `failure_kind` of `timeout`, `signal`, `launch` or `runner_exception`. Small child stderr is returned verbatim, even when empty, and stdout is preserved independently. Oversized streams are condensed in order with markers included in the budget, and the complete stream is spooled to `stderr_full`/`stdout_full` files under the step's files directory, readable with `read`.
+Supply `cmd` and optionally a timeout in seconds. With bwrap active the child starts in the workflow root. An ordinary nonzero exit returns the real exit code; the result also reports `execution_mode` (`bwrap`, `host_fallback`, `host`, or `not_started`) and, when a run is classified as failed, an additive `failure_kind` of `timeout`, `signal`, `launch`, `sandbox_setup` or `runner_exception`. Small child stderr is returned verbatim, even when empty, and stdout is preserved independently. Oversized streams are condensed in order with markers included in the budget, and the complete stream is spooled to `stderr_full`/`stdout_full` files under the step's files directory, readable with `read`.
 
 ## python
 Run Python source or a script and return stdout, stderr and exit status.
@@ -130,7 +130,7 @@ Supply `code` or a readable `file`. A supplied file takes precedence and must al
 ## ruby
 Run Ruby source or a script and return stdout, stderr and exit status.
 
-Supply `code` or a readable `file`. A supplied file takes precedence and must also be visible to the interpreter. Each call starts a fresh Ruby process.
+Supply `code` or a readable `file`. A supplied file takes precedence and must also be visible to the interpreter. Each newly executed job starts a separate Ruby process; Scout job replay is not execution.
 ```json
 {"file": "tmp/script.rb"}
 ```
@@ -144,7 +144,7 @@ Supply `code` or a readable `file`. A supplied file takes precedence and must al
 ## patch
 Apply or preview a diff against the workflow root and return diagnostics for the attempted edits.
 
-Supply a unified diff or a ChatGPT patch block with root-relative paths. Omit `strip` to try strip counts automatically; an ambiguous placement requires an explicit `strip`. Inspect `generated_patch`, `tried_strips`, `used_strip`, `exit_status`, `applied` and `applied_directly`. For a preview set `dry_run: true`; a dry run never writes targets, whatever `apply_direct` says. A unified diff is applied with the system `patch` command only — plain-content blocks that fail conversion are reported, not rescued by writing files directly.
+Prefer `format: unified` for a strict text-only unified diff with deterministic root-relative targets and exact hunk counts. `format: auto` retains compatibility with repaired diffs and ChatGPT patch blocks. Both are forward-only; a dry run reports `planned_files` and no `changed_files`. Omit `strip` to try strip counts automatically; an ambiguous placement requires an explicit `strip`. Inspect `generated_patch`, `tried_strips`, `used_strip`, `exit_status`, `applied` and `applied_directly`. For a preview set `dry_run: true`; a dry run never writes targets, whatever `apply_direct` says. A unified diff is applied with the system `patch` command only — plain-content blocks that fail conversion are reported, not rescued by writing files directly.
 
 ## current_time
 Return the current time as a string with its UTC offset.
@@ -154,7 +154,7 @@ Takes no inputs and uses the workflow process's local time zone.
 ## tsv_info
 Report the interpreted TSV schema, materialized key counts and candidate entity fields as JSON.
 
-Use delimiter and field options for inspection. Both count fields describe the materialized table and cannot measure duplicate input lines. Reporting is side-effect free: persisting a metadata change is the job of `tsv_set_metadata`.
+Use delimiter and field options for inspection, `schema_only: true` for prepared header-only inspection, and `registered_formats: true` for the full registry. Both count fields describe the materialized table and cannot measure duplicate input lines. Reporting is side-effect free: persisting a metadata change is the job of `tsv_set_metadata`.
 ```json
 {"file": "results/counts.tsv"}
 ```

@@ -168,17 +168,15 @@ class TestWorkspaceFilesystem < Test::Unit::TestCase
     end
   end
 
-  # 6. Relative spellings resolve against the process PWD (the base_path
-  #    Workspace passes to authorize_path).
-  def test_relative_path_resolved_against_process_pwd
-    Dir.chdir(Workspace.root.to_s) do
-      assert_equal 'workflow.rb', normalize('workflow.rb', :read)
-      assert_equal './workflow.rb', normalize('./workflow.rb', :read)
-    end
-
-    sub = File.join(Workspace.root, 'tmp')
-    Dir.chdir(sub) do
-      assert_denied('../../etc/passwd', :read)
+  # Relative paths now name the workspace root, not the process cwd.
+  def test_relative_path_resolved_against_workspace_root
+    root = Workspace.root_path
+    Dir.mktmpdir do |other|
+      Dir.chdir(other) do
+        assert_equal File.join(root, 'workflow.rb'), normalize('workflow.rb', :read)
+        assert_equal File.join(root, './workflow.rb'), normalize('./workflow.rb', :read)
+        assert_denied('/etc/passwd', :write)
+      end
     end
   end
 end

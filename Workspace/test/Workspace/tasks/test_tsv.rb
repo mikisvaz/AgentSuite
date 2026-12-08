@@ -443,7 +443,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       assert_not_nil message
       assert_match(/Unknown TSV column "Other"/, message)
       assert_match(/Key field: "Gene ID"/, message)
-      assert_match(/Available value fields: \["Score"\]/, message)
+      assert_match(/Available value fields.*\["Score"\]/, message)
     end
   end
 
@@ -688,7 +688,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       message = error_message(read_job(:tsv_sort, file, column: 'Other'))
       assert_not_nil message
       assert_match(/Key field: "Gene ID"/, message)
-      assert_match(/Available value fields: \["Score"\]/, message)
+      assert_match(/Available value fields.*\["Score"\]/, message)
     end
   end
 
@@ -724,4 +724,36 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       assert_equal ['d'], table['C'][1]
     end
   end
+  def test_default_read_preserves_annotated_source_type
+    {'single' => "#ID\tValue\nA\t1\n", 'list' => "#ID\tValue\tOther\nA\tA|B\t\n", 'flat' => "#ID\tValue\nA\tA|B\n", 'double' => "#ID\tValue\tOther\nA\tA|B\t\n"}.each do |type, records|
+      with_tsv("#: :type=:#{type}\n#{records}") do |file, _|
+        source = TSV.open(file, persist: false)
+        result = TSV.open(StringIO.new(read_job(:tsv_read, file).run), persist: false)
+        assert_equal source.type, result.type
+        assert_equal source.fields, result.fields
+        assert_equal source['A'], result['A']
+      end
+    end
+  end
+
+  def test_metadata_only_preserves_duplicate_physical_records
+    records = "A\tA|B\t\r\nA\tC\tlast\nB\tD\t"
+    with_tsv("#: :type=:list\n#ID\tGene\tScore\n#{records}") do |file, _|
+      result = read_job(:tsv_set_metadata, file, new_key_field: 'Sample', namespace: 'study').run
+      assert_equal true, result[:physical_records_preserved]
+      assert File.binread(file).end_with?(records), 'physical records must be byte-identical'
+    end
+  end
+
+  def test_schema_only_returns_no_row_counts
+    with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _|
+      result = read_job(:tsv_info, file, schema_only: true).run
+      assert_equal 'ID', result[:key_field]
+      assert_equal %w[Gene Score], result[:fields]
+      assert_equal :list, result[:type]
+      assert_equal false, result[:counts_computed]
+      assert_nil result[:unique_keys]
+    end
+  end
+
 end

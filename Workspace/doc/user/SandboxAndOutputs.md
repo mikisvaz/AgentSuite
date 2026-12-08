@@ -10,7 +10,7 @@ Scout-AI combines configuration and grants registered in the calling thread. A g
 | Shared read grant | Read, list and search | Requested as a read-only mount |
 | Directory supplied only through bwrap configuration | Requires an independent file-tool grant | Requested with the configured mount mode |
 
-The core file check also accepts the directory in the workflow process's `PWD` as a root. Workspace passes `Dir.pwd` as the base for ordinary relative file inputs. A bwrap child starts in `Workspace.root`. Prefer relative paths within the working checkout when these directories agree; otherwise use an unambiguous absolute path. Filesystem permissions and file existence still matter after authorization. A read grant inside a wider writable grant does not revoke file-tool write access.
+Ordinary relative file, TSV and script paths resolve against `Workspace.root`, also the subprocess cwd. `pwd` returns that root; `sandbox_paths` separately reports the workflow process cwd. Absolute paths still need authorization. Filesystem permissions and existence matter after authorization. A read grant inside a wider writable grant does not revoke file-tool write access. See the [operational contract](OperationalContract.md) for the deployment policy and migration details.
 
 **Example.** If the calling thread grants read access to `/data/study` and read/write access to `/analysis/results`, `read` can open `/data/study/counts.tsv` and `write` can create `/analysis/results/summary.txt`. With both directories present, a bwrap command requests the input directory as read-only and the results directory as writable. Passing a path in a message to another agent does not register a grant in that agent's thread.
 
@@ -65,11 +65,11 @@ The page also has an approximately 8 KiB serialized-entry budget, so it may cont
 
 The reported mount plan is the base plan, not the complete launcher configuration. The runner adds per-command mounts at launch, which may include the selected interpreter's runtime directories, additional PATH-derived runtime directories, network-related files and the step's files directory. Missing grant targets cannot themselves be bound. `detail: "realized"` reports the reporting process's mount table, not necessarily the mount table of a Workspace execution subprocess.
 
-A missing or disabled bwrap makes the runner warn and execute with host process access. Inspect `execution_mode` in the execution result to distinguish `bwrap` from `host_fallback`. A launch failure may carry `failure_kind: "launch"`; ordinary nonzero process exits retain their actual exit code.
+Execution policy is deployment-controlled (`WORKSPACE_EXECUTION_POLICY`): `preferred` retains host fallback when bwrap is absent; `required` refuses without running the command; `host` intentionally skips bwrap. The result reports `execution_mode` (`bwrap`, `host_fallback`, `host`, or `not_started`). A configured but failed launcher never falls back to the host. Ordinary nonzero exits retain their actual exit code.
 
 ## Which tasks use these checks?
 
-`read`, `read_window`, `list_directory`, `list_directory_page`, `file_stats`, `search` and `search_details` check their supplied input path for read access. `write`, `delete` and `precise_edit` check the target for write access. `copy` checks both endpoints. The four language runners launch fresh processes. An explicit script file for Python, Ruby or R must pass the file read check and be accessible to the child.
+`read`, `read_window`, `list_directory`, `list_directory_page`, `file_stats`, `search` and `search_details` check their supplied input path for read access. `write`, `delete` and `precise_edit` check the target for write access. `copy` checks both endpoints. A newly executed language job launches a separate process; job replay is not a fresh execution. An explicit script file for Python, Ruby or R must pass the file read check and be accessible to the child.
 
 The system patch command uses the exec runner. Patch preparation and the optional direct-write fallback run in the workflow process. `dry_run: true` previews a patch and writes nothing — including when `apply_direct` is true. The TSV tasks use Scout TSV and the workflow process's filesystem access, with task-specific checks. The shared file-tool grant list is therefore insufficient to predict the outcome of every Workspace task.
 

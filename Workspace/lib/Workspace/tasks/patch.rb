@@ -1,3 +1,6 @@
+require 'Workspace/mutation'
+require 'Workspace/unified_patch'
+
 module Workspace
   # ---------------------------------------------------------------------------
   # Unified-diff repair.  Kept from the original: stale hunk counts are
@@ -31,7 +34,7 @@ module Workspace
   end
 
   def self.normalize_unified_diff(diff_text)
-    root = Workspace.root.to_s
+    root = Workspace.root_path
     lines = diff_text.to_s.lines.map(&:chomp)
     output = []
     index = 0
@@ -270,7 +273,7 @@ module Workspace
       return { text: patch_text + "\n", expressible: true, blocks: nil }
     end
 
-    root = Workspace.root.to_s
+    root = Workspace.root_path
 
     ensure_rel = lambda do |p|
       p = patch_rel_path(p)
@@ -582,6 +585,8 @@ module Workspace
           else
             t = to_target.call(b_name, strip)
             plan << { action: :write, rel: t[0], abs: t[1] } if t
+            old = to_target.call(a_name, strip)
+            plan << { action: :write, rel: old[0], abs: old[1] } if old
           end
         end
         a_name = nil
@@ -594,7 +599,7 @@ module Workspace
   # Raw-diff (and generated-diff) plan for a single strip — the shape the
   # apply/report steps need once the probe has selected `-pN`.
   def self.patch_raw_target_plan(diff_text, strip, root = nil)
-    root ||= Workspace.root.to_s
+    root ||= Workspace.root_path
     lines = diff_text.to_s.lines.map(&:chomp)
     a_name = nil
     plan = []
@@ -633,12 +638,89 @@ module Workspace
     plan.uniq { |t| [t[:action], t[:rel]] }
   end
 
-  input :patch, :text, 'Patch content', nil, required: true
+  # Preferred strict path: exact unified diff, one deterministic placement.
+  # The legacy format is isolated below for compatibility with callers that
+  # depend on patch blocks or repaired hunk counts.
+  helper :strict_patch do |text, strip, dry_run|
+    root = Workspace.root_path
+    begin
+      used_strip, plan, payload = WorkspaceUnifiedPatch.plan(text, root: root, strip: strip)
+    rescue ArgumentError => e
+      return {applied: false, applied_directly: false, exit_status: 1,
+              failure_kind: :malformed_patch, stderr: e.message, stdout: '', changed_files: []}.to_json
+    end
+    plan.each do |target|
+      normalize(target[:abs], :write)
+      path = target[:abs]
+      exists = File.exist?(path) || File.symlink?(path)
+      invalid = if target[:action] == :add
+                  exists
+                else
+                  !File.file?(path) || File.symlink?(path) || File.stat(path).nlink > 1
+                end
+      if invalid
+        return {applied: false, applied_directly: false, exit_status: 1, failure_kind: :precondition_conflict,
+                stdout: '', stderr: "Target state incompatible with #{target[:action]}: #{target[:rel]}", changed_files: []}.to_json
+      end
+    end
+    # GNU patch may choose either header; the parser verified they refer to
+    # the same destination after strip. Reject lexical aliases resolving to
+    # the same physical path (including symlinked parent directories).
+    identities = plan.map do |t|
+      path = t[:abs]
+      missing = []
+      until File.exist?(path)
+        missing.unshift(File.basename(path))
+        path = File.dirname(path)
+      end
+      File.join(File.realpath(path), *missing)
+    end
+    if identities.uniq.length != identities.length
+      return {applied: false, applied_directly: false, exit_status: 1, failure_kind: :precondition_conflict,
+              stdout: '', stderr: 'Two patch targets resolve to the same file', changed_files: []}.to_json
+    end
+    artifact = file('patch.diff')
+    file('original.patch').write text
+    artifact.write payload
+    artifact_path = persist_full_stream(payload, 'patch_full')
+    base = {used_strip: used_strip, applied: false, applied_directly: false,
+            planned_files: plan.map { |t| t[:rel] }, changed_files: [],
+            generated_patch: bound_head_tail(payload, 4000)}
+    base[:patch_full] = artifact_path if artifact_path
+    args = ['--batch', '--forward', '--fuzz=0', '--no-backup-if-mismatch', '--reject-file=-',
+            "-p#{used_strip}", '-d', root, '-i', File.absolute_path(artifact.to_s)]
+    before = plan.to_h { |t| [t[:rel], WorkspaceMutation.fingerprint(t[:abs])] }
+    preview = cmd_json(:patch, args + ['--dry-run'])
+    if preview[:exit_status].to_i != 0 || dry_run
+      return preview.merge(base).merge(failure_kind: preview[:exit_status].to_i == 0 ? nil : (preview[:failure_kind] || :patch_not_applied)).to_json
+    end
+    after_preview = plan.to_h { |t| [t[:rel], WorkspaceMutation.fingerprint(t[:abs])] }
+    if before != after_preview
+      return base.merge(exit_status: 1, stdout: '', stderr: 'Targets changed during patch preflight', failure_kind: :precondition_conflict).to_json
+    end
+    applied = cmd_json(:patch, args)
+    after = plan.to_h { |t| [t[:rel], WorkspaceMutation.fingerprint(t[:abs])] }
+    unknown = plan.map { |t| t[:rel] }.select { |rel| before[rel].first == :unavailable || after[rel].first == :unavailable }
+    changed = before.keys.reject { |rel| unknown.include?(rel) || before[rel] == after[rel] }
+    ok = applied[:exit_status].to_i == 0
+    applied.merge(base).merge(applied: ok, changed_files: changed,
+                              unverified_files: unknown,
+                              failure_kind: ok ? nil : (changed.empty? ? applied[:failure_kind] || :patch_not_applied : :partial_commit)).to_json
+  end
+
+  input :patch, :text, 'Unified text diff (preferred format: unified); legacy patch blocks supported with format: auto', nil, required: true
   input :strip, :integer, 'Number for patch -pN (strip count). Required (no auto-detect) when more than one candidate strip count would place the patch; otherwise nil auto-detects.', nil
   input :dry_run, :boolean, 'Preview the system patch command. Read-only: never applies, never writes targets, even when apply_direct is true.', false
   input :apply_direct, :boolean, 'Allow eligible plain-content blocks (*** ... File:) to write directly when no strip count succeeds or the change is not diff-expressible. Raw unified diffs are never applied directly. Ignored during dry_run.', false
+  input :format, :select, 'unified: strict text diff; auto: legacy patch-block and repaired-diff compatibility', 'auto', select_options: %w(unified auto)
   extension :json
-  task :patch => :text do |patch_text, strip, dry_run, apply_direct|
+  task :patch => :text do |patch_text, strip, dry_run, apply_direct, format|
+    WorkspaceMutation.synchronize do
+    if format.to_s == 'unified'
+      raise ParameterException, 'apply_direct is only supported by the legacy patch format' if apply_direct && !dry_run
+      next strict_patch(patch_text, strip, dry_run)
+    end
+    raise ParameterException, 'Unknown patch format' unless format.nil? || format.to_s.empty? || format.to_s == 'auto'
     patch_text ||= ''
     dry_run = !!dry_run
     apply_direct = !!apply_direct && !dry_run
@@ -646,10 +728,11 @@ module Workspace
     file('original.patch').write patch_text
 
     tried = []
+    probes = {}
     final = nil
     used_strip = nil
 
-    root = Workspace.root.to_s
+    root = Workspace.root_path
 
     # -----------------------------------------------------------------------
     # 1. PARSE ONCE (plan items 3, 5).  The same block plan feeds
@@ -673,6 +756,7 @@ module Workspace
     meta = Workspace.convert_chatgpt_patch_with_meta(patch_text)
     generated = meta[:text]
     expressible = meta[:expressible]
+    Workspace.patch_target_plan(generated, root, candidate_strips).each { |t| normalize(t[:abs], :write) } if expressible
     tmp_patch = file('patch.diff')
     tmp_patch.write generated
 
@@ -690,7 +774,8 @@ module Workspace
         tried_strips: tried,
         used_strip: used_strip,
         applied: false,
-        applied_directly: false
+        applied_directly: false,
+        changed_files: []
       }
       base[:patch_full] = full_diff_path if full_diff_path
       base.merge(extra)
@@ -704,7 +789,7 @@ module Workspace
     #    output is reported and nothing else runs.
     # -----------------------------------------------------------------------
     probe_args = lambda do |p, extra = []|
-      ['--batch', "-p#{p}", '-d', root, *extra, '-i', tmp_patch.to_s]
+      ['--batch', '--forward', '--no-backup-if-mismatch', '--reject-file=-', "-p#{p}", '-d', root, *extra, '-i', File.absolute_path(tmp_patch.to_s)]
     end
 
     probe = lambda do |p|
@@ -714,6 +799,7 @@ module Workspace
                  stderr: bound_head_tail(res[:stderr].to_s, 2000),
                  exit_status: res[:exit_status] }
       final = res
+      probes[p] = res
       res
     end
 
@@ -838,6 +924,7 @@ module Workspace
       end
     end
     used_strip = working_strips.first
+    final = probes[used_strip] unless used_strip.nil?
 
     # -----------------------------------------------------------------------
     # 4. NO WORKING STRIP → plain-block direct writer (blocks only); a raw
@@ -857,6 +944,9 @@ module Workspace
         plan = blocks.map do |blk|
           rel, abs = Workspace.patch_block_target(blk[:path], root)
           raise ScoutException, "Patch target is a directory: #{abs}" if File.directory?(abs)
+          if blk[:action] == :add && (File.exist?(abs) || File.symlink?(abs))
+            raise ParameterException, "Add target already exists: #{rel}"
+          end
           if blk[:action] == :update && !File.exist?(abs)
             raise ScoutException,
                   "Update target does not exist: #{rel} (patch does not create files; use write)"
@@ -865,18 +955,27 @@ module Workspace
         end
 
         changed = []
+        before = plan.to_h { |op| [op[:rel], WorkspaceMutation.fingerprint(op[:abs])] }
         begin
           plan.each do |op|
             case op[:action]
             when :add, :update
               FileUtils.mkdir_p(File.dirname(op[:abs]))
-              tmp = "#{op[:abs]}.tmp.#{Process.pid}"
-              File.open(tmp, 'wb') { |f| f.write(op[:content]) }
-              FileUtils.mv(tmp, op[:abs])
+              if File.exist?(op[:abs])
+                WorkspaceMutation.replace_file(op[:abs], op[:content])
+              else
+                Tempfile.create(['.workspace-patch-', '.tmp'], File.dirname(op[:abs])) do |tmp|
+                  tmp.binmode
+                  tmp.write(op[:content])
+                  tmp.flush
+                  File.chmod(0666 & ~File.umask, tmp.path)
+                  File.rename(tmp.path, op[:abs])
+                end
+              end
             when :delete
-              FileUtils.rm_f(op[:abs])
+              File.unlink(op[:abs]) if File.exist?(op[:abs]) || File.symlink?(op[:abs])
             end
-            changed << op[:rel]
+            changed << op[:rel] if before[op[:rel]] != WorkspaceMutation.fingerprint(op[:abs])
           end
           next build_base.call(
             exit_status: 0,
@@ -888,11 +987,12 @@ module Workspace
             suggestion: 'Applied directly.'
           ).to_json
         rescue StandardError => e
-          tried << { strip: 'apply_direct', stdout: '', stderr: e.message, exit_status: 1 }
+          changed = plan.select { |op| before[op[:rel]] != WorkspaceMutation.fingerprint(op[:abs]) }.map { |op| op[:rel] }
+          tried << { strip: 'apply_direct', stdout: '', stderr: bound_head_tail(e.message, 1000), exit_status: 1 }
           next build_base.call(
             exit_status: 1,
             stdout: '',
-            stderr: e.message,
+            stderr: bound_head_tail(e.message, 1000),
             applied: false,
             applied_directly: false,
             changed_files: changed,
@@ -933,7 +1033,7 @@ module Workspace
           suggestion = 'Not expressible as a unified diff (empty file add/delete). Re-run with apply_direct: true to write directly.'
         end
         next build_base.call(
-          exit_status: (final ? final[:exit_status].to_i : 1),
+          exit_status: (final && final[:exit_status].to_i != 0 ? final[:exit_status].to_i : 1),
           stdout: (final ? final[:stdout].to_s : ''),
           stderr: (final ? final[:stderr].to_s : ''),
           suggestion: suggestion
@@ -965,7 +1065,8 @@ module Workspace
         stdout: final[:stdout].to_s,
         stderr: final[:stderr].to_s,
         applied: false,
-        changed_files: target_plan.map { |t| t[:rel] },
+        planned_files: Workspace.patch_raw_target_plan(generated, used_strip, root).map { |t| t[:rel] },
+        changed_files: [],
         suggestion: 'Dry run OK. Re-run with dry_run: false to apply.'
       ).to_json
     end
@@ -976,21 +1077,26 @@ module Workspace
     #    every candidate strip) was already authorized at step 2, BEFORE the
     #    probe ran.
     # -----------------------------------------------------------------------
+    selected = Workspace.patch_target_plan(generated, root, [used_strip])
+    before = selected.to_h { |t| [t[:rel], WorkspaceMutation.fingerprint(t[:abs])] }
     apply_res = cmd_json(:patch, probe_args.call(used_strip))
+    after = selected.to_h { |t| [t[:rel], WorkspaceMutation.fingerprint(t[:abs])] }
+    unknown = before.keys.select { |rel| before[rel].first == :unavailable || after[rel].first == :unavailable }
+    changed = before.keys.reject { |rel| unknown.include?(rel) || before[rel] == after[rel] }
     ok = apply_res[:exit_status].to_i == 0
     result = build_base.call(
       exit_status: apply_res[:exit_status],
       stdout: apply_res[:stdout].to_s,
       stderr: apply_res[:stderr].to_s,
       applied: ok,
-      suggestion: ok ? 'Applied successfully.' : 'Patch failed on apply. Inspect stderr and the patch_full artifact.'
+      planned_files: selected.map { |t| t[:rel] },
+      changed_files: changed,
+      unverified_files: unknown,
+      suggestion: ok ? 'Applied successfully.' : 'Patch failed on apply. Inspect changed_files, stderr and the patch_full artifact.'
     )
-    if ok
-      result[:changed_files] = Workspace
-                               .patch_raw_target_plan(generated, used_strip, root)
-                               .map { |t| t[:rel] }
-    end
+    result[:failure_kind] = changed.empty? ? (apply_res[:failure_kind] || :patch_not_applied) : :partial_commit unless ok
     next result.to_json
+    end
   end
 
   export_exec :patch

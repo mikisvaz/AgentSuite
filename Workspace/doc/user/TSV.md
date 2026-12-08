@@ -1,3 +1,5 @@
+> See [Operational contract](OperationalContract.md#specialized-tsv-tools): source type is respected by default; schema-only inspection and prepared-header metadata updates are available.
+
 # Working with TSV files in Workspace
 
 Workspace provides a small suite for inspecting, reading, querying, editing,
