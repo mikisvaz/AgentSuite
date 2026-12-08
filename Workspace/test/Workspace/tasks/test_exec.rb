@@ -15,7 +15,11 @@ class TestExec < Test::Unit::TestCase
   MISSING_EXE = 'definitely-not-a-real-executable-xyz'
 
   def call_bash(cmd, extra = {})
-    LLM.call_workflow(Workspace, :bash, { 'cmd' => cmd, 'timeout' => 20 }.merge(extra))
+    # bash is not an exec export (only ruby is), so LLM.call_workflow would
+    # return the raw Step; exec_type: 'exec' forces the same decoded result
+    # the exported tool surface produces, without changing exports.
+    LLM.call_workflow(Workspace, :bash,
+                      { 'cmd' => cmd, 'timeout' => 20, 'exec_type' => 'exec' }.merge(extra))
   end
 
   def in_host_fallback
@@ -444,6 +448,58 @@ class TestExec < Test::Unit::TestCase
       assert_nil r[:failure_kind]
       assert_equal "Process 123 failed - not found\n", r[:stderr],
                    'small stderr must come back verbatim under the shared rule'
+    end
+  end
+
+  # --- W-01/W-07 alignment: script-file surface ---------------------------
+
+  def test_ruby_task_requires_code_or_file
+    in_host_fallback do
+      r = LLM.call_workflow(Workspace, :ruby,
+                            { 'jobname' => 'ruby_requires_code_or_file' })
+      assert ParameterException === r, 'controlled missing-input error must surface'
+      assert_include r.message, 'Provide either a file or code to run'
+    end
+  end
+
+  def test_persisted_script_with_local_import_runs_through_file_input
+    # A real script on disk, with a sibling library: require_relative must
+    # resolve against the ACTUAL script file, so the file: input must run
+    # it in place (an inline copy would run from the job-local base and
+    # fail to find the library).
+    in_host_fallback do
+      Dir.mktmpdir('w07-script') do |dir|
+        Open.write(File.join(dir, 'cast_lib.rb'),
+                   "module CastLib\n  def self.up(s)\n    s.upcase\n  end\nend\n")
+        script = File.join(dir, 'case.rb')
+        Open.write(script,
+                   "$LOAD_PATH.unshift __dir__\nrequire 'cast_lib'\nputs CastLib.up('ok')\n")
+        r = LLM.call_workflow(Workspace, :ruby,
+                              { 'jobname' => 'w07_persisted_local_import',
+                                'file' => script })
+        assert_equal 0, r[:exit_status], "stderr=#{r[:stderr].to_s[0,300].inspect}"
+        assert_equal "OK\n", r[:stdout],
+                     'local import must resolve against the real script file'
+        assert r[:cwd], 'exec result must report the child working directory'
+        assert r[:execution_mode], 'exec result must report the execution mode'
+      end
+    end
+  end
+
+  def test_inline_code_runs_from_job_local_base_not_the_project
+    # Inline code is written to a job-local temporary script before
+    # execution: __FILE__ names that temporary location, never the project.
+    in_host_fallback do
+      r = LLM.call_workflow(Workspace, :ruby,
+                            { 'jobname' => 'w07_inline_base',
+                              'code' => 'puts __FILE__' })
+      assert_equal 0, r[:exit_status]
+      base = r[:stdout].to_s.chomp
+      assert_match(%r{\.json\.files/script\.rb\z}, base,
+                   'inline code must run from the job files dir')
+      project_root = File.expand_path('../../..', __dir__)
+      refute base.start_with?(project_root),
+             'inline code must not claim to run from the project directory'
     end
   end
 end

@@ -75,7 +75,7 @@ The system patch command uses the exec runner. Patch preparation and the optiona
 
 ## Execution results and files
 
-A language runner returns `stdout`, `stderr` and `exit_status`. Inspect the status before using stdout as the result. An ordinary nonzero exit is returned with the real exit code; `-1` appears only when no exit code exists. A classified failure additionally carries `failure_kind` (`timeout`, `signal`, `launch` or `runner_exception`).
+A language runner returns `stdout`, `stderr` and `exit_status`. A successful wrapper call is not the same as a zero exit status, and a zero exit status is not proof of a scientific result: inspect the status before using stdout, then check that the outputs say what you claim. An ordinary nonzero exit is returned with the real exit code; `-1` appears only when no exit code exists. A classified failure additionally carries `failure_kind` (`timeout`, `signal`, `launch` or `runner_exception`).
 
 Streams are bounded, never silently dropped. Small child stderr is returned verbatim — including empty stderr — and stdout is preserved independently of stderr. When a stream is oversized, the result carries an in-order head/tail excerpt whose budget includes the elision markers, and the complete stream is spooled to a file under the step's `files_dir`, referenced as `stdout_full`/`stderr_full` and readable with `read` in the same caller context.
 

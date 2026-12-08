@@ -1,0 +1,5 @@
+#: :type=:double
+#Signature	Gene	Score
+positive	TP53|BRCA1	2.4|1.8
+negative	MYC	-1.8
+positive	CDKN1A	1.1

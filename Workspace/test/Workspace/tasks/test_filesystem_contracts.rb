@@ -44,8 +44,15 @@ class TestWorkspaceFilesystemContracts < Test::Unit::TestCase
     res
   end
 
+  # Fresh job invocation: clean and recompute instead of accepting a cached
+  # result, so an older-shaped job on disk (for example a stale Default.json
+  # from a previous result shape) cannot make a test pass by replay.
   def run_task_raw(name, inputs)
-    run_task(name, inputs)
+    inputs = inputs.transform_keys(&:to_s)
+    job = Workspace.job(name, inputs)
+    job.clean if job.respond_to?(:clean)
+    job.run
+    job.load
   end
 
   # ---------------- read (plan step 5) ----------------
@@ -414,6 +421,8 @@ class TestWorkspaceFilesystemContracts < Test::Unit::TestCase
     FileUtils.mkpath(File.join(TREE, 'top'))
     File.write(File.join(TREE, 'top', 'other.txt'),
                "unrelated\nmore NEEDLE-CONTENT-2 here\nend\n")
+    File.write(File.join(TREE, 'multi-needle.txt'),
+               "NEEDLE-MULTI alpha\nother line\nNEEDLE-MULTI beta\nNEEDLE-MULTI gamma\n")
     File.write(File.join(TREE, 'punct.txt'), "contains a.b*c[1] literally\n")
     FileUtils.mkpath(File.join(TREE, 'compressed'))
     Zlib::GzipWriter.open(File.join(TREE, 'compressed', 'needle.gz')) do |gz|
@@ -561,6 +570,166 @@ class TestWorkspaceFilesystemContracts < Test::Unit::TestCase
     assert_equal 99, m[:line]
   end
 
+  # ---------- W-02: single readable regular file as search root ----------
+
+  def test_search_single_file_root_reports_basename_and_line
+    f = File.join(TREE, 'top', 'other.txt')
+    assert_equal ['other.txt'], run_task_raw(:search, {path: f, query: 'NEEDLE-CONTENT-2'})
+    d = run_task_raw(:search_details, {path: f, query: 'NEEDLE-CONTENT-2'})
+    assert_equal f, d[:path], 'search_details.path identifies the supplied file'
+    assert_equal 1, d[:match_count]
+    m = d[:matches].first
+    assert_equal 'other.txt', m[:path]
+    assert_equal 2, m[:line]
+    assert_include m[:snippet], 'NEEDLE-CONTENT-2'
+    # max_results: 0 keeps meaning "no result-count cap" for a file root
+    assert_equal ['other.txt'], run_task_raw(:search, {path: f, query: 'NEEDLE-CONTENT-2', max_results: 0})
+  end
+
+  def test_search_single_file_root_positive_max_results_caps_and_discloses
+    f = File.join(TREE, 'multi-needle.txt')
+    # No cap: the whole file is scanned; the compact array keeps its
+    # per-FILE shape (one entry per matching file, like directory mode)
+    # even when several lines match, and details report the first
+    # matching line — there is no multi-match pagination within one file.
+    assert_equal ['multi-needle.txt'],
+                 run_task_raw(:search, {path: f, query: 'NEEDLE-MULTI', max_results: 0})
+    d0 = run_task_raw(:search_details, {path: f, query: 'NEEDLE-MULTI', max_results: 0})
+    assert_equal 1, d0[:match_count]
+    assert_equal 1, d0[:matches].first[:line]
+    refute d0[:truncated], 'no cap and the whole file was scanned'
+    # Positive cap: the count cap is reached and disclosed as an
+    # incomplete scan, not a complete negative.
+    d = run_task_raw(:search_details, {path: f, query: 'NEEDLE-MULTI', max_results: 1})
+    assert_equal 1, d[:match_count]
+    assert_equal ['multi-needle.txt'], run_task_raw(:search, {path: f, query: 'NEEDLE-MULTI', max_results: 1})
+    assert d[:truncated], 'a reached result-count cap is not a complete negative'
+  end
+
+  def test_search_single_file_root_no_match_is_clean_negative
+    f = File.join(TREE, 'top', 'other.txt')
+    assert_equal [], run_task_raw(:search, {path: f, query: 'NO-SUCH-NEEDLE-ANYWHERE'})
+    d = run_task_raw(:search_details, {path: f, query: 'NO-SUCH-NEEDLE-ANYWHERE'})
+    assert_equal [], d[:matches]
+    assert_equal 1, d[:scanned_files]
+    assert_equal 0, d[:skipped_files]
+    refute d[:truncated], 'a fully scanned single file with no hit is a complete negative'
+    assert_equal [], d[:truncated_reasons]
+  end
+
+  def test_search_single_file_root_missing_path
+    e = assert_raise(ParameterException) do
+      run_task_raw(:search, {path: File.join(FIXTURES, 'no-such-file.txt'), query: 'NEEDLE'})
+    end
+    assert_include e.message, 'not found'
+  end
+
+  def test_search_single_file_root_needs_no_parent_grant
+    # A separately granted file must be searchable even when its parent
+    # directory is NOT granted, and the file grant must never widen
+    # into a parent-directory grant.
+    dir = File.expand_path('~/.rbbt/tmp/workspace-w02-single-grant')
+    FileUtils.rm_rf(dir)
+    FileUtils.mkpath(dir)
+    f = File.join(dir, 'granted-file.txt')
+    File.write(f, "SINGLE-GRANT-NEEDLE\n")
+    before_w = (Thread.current['allowed_paths'] || []).dup
+    before_r = (Thread.current['allowed_read_paths'] || []).dup
+    begin
+      LLM::Sandbox.allow_read_path(f)
+      assert_equal ['granted-file.txt'],
+                   run_task_raw(:search, {path: f, query: 'SINGLE-GRANT-NEEDLE'})
+      assert_raise(SandboxAccessViolation) do
+        run_task_raw(:search, {path: dir, query: 'SINGLE-GRANT-NEEDLE'})
+      end
+    ensure
+      Thread.current['allowed_paths'] = before_w
+      Thread.current['allowed_read_paths'] = before_r
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  def test_search_single_file_root_denied_symlink_escape_rejected
+    # A symlink root escaping every grant is refused by the same shared
+    # check that guards candidates: nothing is opened, and no parent
+    # directory is granted to resolve it.
+    link = File.join(DENIAL_TREE, 'denied-link.txt')
+    assert_raise(SandboxAccessViolation) do
+      run_task_raw(:search, {path: link, query: DENIED_SECRET})
+    end
+  end
+
+  def test_search_single_file_root_binary_and_oversize_skips
+    # Binary root: the same skip policy as directory mode — never opened
+    # for content, counted in skipped_files, no match surfaces.
+    d = run_task_raw(:search_details, {path: File.join(TREE, 'binary', 'blob.bin'), query: 'NEEDLE'})
+    assert_equal [], d[:matches]
+    assert_equal 0, d[:scanned_files]
+    assert_equal 1, d[:skipped_files]
+    # Oversize root: the skip is DISCLOSED, never a complete negative.
+    d2 = run_task_raw(:search_details, {path: File.join(OVERSIZE_TREE, 'huge.txt'), query: 'NEEDLE-NEVER-IN-FILE'})
+    assert_equal 0, d2[:match_count]
+    assert_equal 1, d2[:skipped_files]
+    assert d2[:truncated], 'an oversize skip must never look complete'
+    assert_include d2[:truncated_reasons], :oversize, d2.inspect
+  end
+
+  def test_search_single_file_root_literal_regexp_punctuation
+    f = File.join(TREE, 'punct.txt')
+    assert_equal ['punct.txt'], run_task_raw(:search, {path: f, query: 'a.b*c[1]'})
+    assert_equal 1, run_task_raw(:search_details, {path: f, query: 'a.b*c[1]'})[:match_count]
+  end
+
+  def test_search_single_file_root_agrees_with_directory_root
+    f = File.join(TREE, 'top', 'other.txt')
+    dir_d = run_task_raw(:search_details, {path: TREE, query: 'NEEDLE-CONTENT-2'})
+    file_d = run_task_raw(:search_details, {path: f, query: 'NEEDLE-CONTENT-2'})
+    dir_m = dir_d[:matches].find { |x| x[:path] == 'top/other.txt' }
+    assert_not_nil dir_m, 'directory mode must keep reporting the same hit'
+    file_m = file_d[:matches].first
+    assert_equal 'other.txt', file_m[:path]
+    assert_equal dir_m[:line], file_m[:line]
+    assert_equal dir_m[:snippet], file_m[:snippet]
+    # Compact array agreement: directory mode reports the file relative
+    # to the root, single-file mode reports its basename.
+    assert_include run_task_raw(:search, {path: TREE, query: 'NEEDLE-CONTENT-2'}), 'top/other.txt'
+    assert_equal ['other.txt'], run_task_raw(:search, {path: f, query: 'NEEDLE-CONTENT-2'})
+  end
+
+  def test_search_single_file_root_fifo_rejected_without_blocking
+    # A FIFO root must be rejected as a non-regular file BEFORE any
+    # open, so it can never block. This is exercised on the task body
+    # (the workflow step module) rather than through Workspace.job:
+    # job CREATION digests a :path input by opening single files for
+    # MD5, and opening a FIFO with no writer blocks in the job layer
+    # (scout-essentials), before the task body runs. The guard itself
+    # opens nothing.
+    fifo = File.join(FIFO_TREE, 'pipe.fifo')
+    receiver = Object.new.extend(Workspace.step_module)
+    e = assert_raise(ParameterException) do
+      Timeout.timeout(10) { receiver.search_run(fifo, 'NEEDLE', 10, 10) }
+    end
+    assert_include e.message, 'Not a regular file or directory'
+  end
+
+  def test_search_fifo_root_through_job_boundary_completes_without_blocking
+    # The FULL invocation boundary, unlike the task-body test above: the
+    # job layer digests a :path input by content, and an unpatched
+    # Digest::MD5.file on a writer-less FIFO blocks forever. The digest
+    # guard refined in workflow.rb must keep job creation non-blocking,
+    # then the task body rejects the non-regular root.
+    fifo = File.join(FIFO_TREE, 'pipe.fifo')
+    e = assert_raise(ParameterException) do
+      Timeout.timeout(10) { run_task_raw(:search_details, {path: fifo, query: 'NEEDLE'}) }
+    end
+    assert_include e.message, 'Not a regular file or directory'
+
+    e2 = assert_raise(ParameterException) do
+      Timeout.timeout(10) { run_task_raw(:search, {path: fifo, query: 'NEEDLE'}) }
+    end
+    assert_include e2.message, 'Not a regular file or directory'
+  end
+
   # ---------------- list_directory / paging ----------------
 
   # A bounded page can observe at most page_size + 1 entries (the extra
@@ -607,6 +776,78 @@ class TestWorkspaceFilesystemContracts < Test::Unit::TestCase
     d = run_task_raw(:list_directory, {directory: TREE, recursive: true, stats: true})
     sizes = d[:stats].values.collect { |v| v[:size] }
     assert sizes.uniq.length > 1, 'stats must not be one repeated (leaked) value'
+  end
+
+  # ---------- W-03: compact relative paging for list_directory_page ----------
+
+  def test_list_directory_page_relative_entries_match_absolute
+    abs = run_task_raw(:list_directory_page, {directory: TREE, recursive: true, page: 1, page_size: 4, stats: true})
+    rel = run_task_raw(:list_directory_page, {directory: TREE, recursive: true, page: 1, page_size: 4, stats: true,
+                                              relative: true})
+    assert_equal abs[:files].length, rel[:files].length
+    assert_equal abs[:directories].length, rel[:directories].length
+    assert_equal abs[:page], rel[:page]
+    assert_equal abs[:page_size], rel[:page_size]
+    assert_equal abs[:entries_on_page], rel[:entries_on_page]
+    assert_equal abs[:total_entries], rel[:total_entries]
+    assert_equal abs[:more], rel[:more]
+    assert_equal TREE, rel[:root], 'the root is included once'
+    refute abs.key?(:root), 'absolute mode must not grow a root key'
+    abs[:files].zip(rel[:files]).each do |a, r|
+      assert_equal a, File.join(rel[:root], r), 'every relative entry resolves to the same file'
+      assert_equal a.sub(%r{\A#{Regexp.escape(TREE)}/}, ''), r
+    end
+    abs[:directories].zip(rel[:directories]).each do |a, r|
+      assert_equal a, File.join(rel[:root], r), 'every relative entry resolves to the same directory'
+    end
+    # stats are re-keyed to the same relative spelling as the entries,
+    # with the same size/mtime value shape
+    assert_equal (rel[:files] + rel[:directories]).sort, rel[:stats].keys.sort
+    rel[:stats].each_value do |v|
+      assert v.key?(:size)
+      assert v.key?(:mtime)
+    end
+  end
+
+  def test_list_directory_page_relative_paging_is_deterministic
+    seen = []
+    page = 1
+    loop do
+      r = run_task_raw(:list_directory_page, {directory: TREE, recursive: true, page: page, page_size: 3,
+                                              relative: true})
+      entries = r[:files] + r[:directories]
+      entries.each { |e| refute seen.include?(e), "entry #{e} repeated across pages" }
+      seen.concat(entries)
+      break unless r[:more]
+      page += 1
+    end
+    all = run_task_raw(:list_directory_page, {directory: TREE, recursive: true, page: 1, page_size: 0,
+                                              relative: true})
+    assert_equal (all[:files] + all[:directories]).sort, seen.sort
+    refute all[:more]
+  end
+
+  def test_list_directory_page_relative_listing_is_fresh
+    dir = File.join(FIXTURES, 'fresh_tree')
+    FileUtils.rm_rf(dir)
+    FileUtils.mkpath(dir)
+    begin
+      File.write(File.join(dir, 'a.txt'), 'A')
+      p1 = run_task_raw(:list_directory_page, {directory: dir, recursive: false, page: 1, page_size: 0,
+                                               relative: true})
+      assert_equal ['a.txt'], p1[:files]
+      assert_equal [], p1[:directories]
+      # Contents mutated between calls must be reflected in the next
+      # call — no caching, snapshot or memoization.
+      File.write(File.join(dir, 'b.txt'), 'B')
+      FileUtils.mkpath(File.join(dir, 'sub'))
+      p2 = run_task_raw(:list_directory_page, {directory: dir, recursive: false, page: 1, page_size: 0,
+                                               relative: true})
+      assert_equal ['a.txt', 'b.txt'], p2[:files].sort
+      assert_equal ['sub'], p2[:directories]
+    ensure
+      FileUtils.rm_rf(dir)
+    end
   end
 
   # ---------------- file_stats ----------------
@@ -671,11 +912,123 @@ class TestWorkspaceFilesystemContracts < Test::Unit::TestCase
 
   # ---------------- sandbox_paths ----------------
 
-  def test_sandbox_paths_lean_by_default_and_verbose_opt_in
+  def test_sandbox_paths_summary_is_lean_by_default
     lean = run_task_raw(:sandbox_paths, {})
-    assert lean.key?(:root)
-    refute lean.key?(:realized_mounts), 'verbose field must be opt-in'
-    verbose = run_task_raw(:sandbox_paths, {verbose: true})
-    assert verbose.key?(:realized_mounts)
+    assert_equal 'summary', lean[:detail].to_s
+    %i(root pwd pwd_realpath bwrap detail writable_count readable_count note).each do |key|
+      assert lean.key?(key), "summary must include #{key}"
+    end
+    refute lean.key?(:realized_mounts), 'summary detail must not include the realized mount table'
+    refute lean.key?(:grants), 'summary detail must not include the grant inventory'
+    refute lean.key?(:mounts), 'summary detail must not include the mount plan'
+  end
+
+  def test_sandbox_paths_unknown_verbose_input_resolves_to_the_summary_job
+    # verbose is not a declared input: it is dropped and the job name is the
+    # same as the empty-input job, so the lean summary contract applies.
+    plain = Workspace.job(:sandbox_paths, {})
+    with_verbose = Workspace.job(:sandbox_paths, {'verbose' => 'true'})
+    assert_equal plain.path, with_verbose.path,
+                 'verbose must not create a separate job; it is silently dropped'
+    result = run_task_raw(:sandbox_paths, {verbose: true})
+    refute result.key?(:realized_mounts), 'there is no verbose opt-in; see detail: realized'
+  end
+
+  def test_sandbox_paths_path_reports_per_mode_authorization
+    # The file content is itself a path-like string: the path input must
+    # report the requested spelling, never the file content.
+    target = File.join(FIXTURES, 'diagnostic-marker.txt')
+    Open.write(target, "/definitely/not/a/granted/path.txt\n")
+
+    r = run_task_raw(:sandbox_paths, {path: target})
+    assert_equal 'path', r[:detail].to_s
+    assert_equal target, r[:path], 'path input must not be replaced by file content'
+
+    read = r[:authorization][:read]
+    write = r[:authorization][:write]
+    assert read[:allowed], 'granted readable file must report read allowed'
+    assert_equal 'contained', read[:reason].to_s
+    assert_equal true, read[:exists]
+    assert write[:allowed]
+    assert_equal 'contained', write[:reason].to_s
+  ensure
+    FileUtils.rm_f(target)
+  end
+
+  def test_sandbox_paths_path_reports_denied_and_prospective
+    denied = '/definitely/not/granted/no-such-file.txt'
+    r = run_task_raw(:sandbox_paths, {path: denied})
+    assert_equal denied, r[:path]
+    refute r[:authorization][:read][:allowed]
+    assert_equal 'outside_grants', r[:authorization][:read][:reason].to_s
+    refute r[:authorization][:write][:allowed]
+    assert_equal 'outside_grants', r[:authorization][:write][:reason].to_s
+
+    prospective = File.join(FIXTURES, 'prospective-output.txt')
+    rp = run_task_raw(:sandbox_paths, {path: prospective})
+    assert rp[:authorization][:write][:allowed], 'prospective output under a writable grant must be writable'
+    assert_equal 'contained', rp[:authorization][:write][:reason].to_s
+    assert_equal false, rp[:authorization][:write][:exists], 'prospective path does not exist yet'
+  end
+
+  def test_sandbox_paths_paged_inventories
+    grants = run_task_raw(:sandbox_paths, {detail: 'grants', limit: 2, offset: 1})
+    inv = grants[:grants]
+    %i(total offset returned next_offset truncated entries).each { |k| assert inv.key?(k), "grants inventory must include #{k}" }
+    assert_equal 1, inv[:offset]
+    assert_equal 2, inv[:returned]
+    entry = inv[:entries].first
+    %i(path symlink realpath exists type mode origin).each { |k| assert entry.key?(k), "grant entry must include #{k}" }
+
+    mounts = run_task_raw(:sandbox_paths, {detail: 'mounts', limit: 2})
+    minv = mounts[:mounts]
+    assert minv[:total] >= minv[:returned]
+    mentry = minv[:entries].first
+    %i(source destination mode requested_path redirect).each { |k| assert mentry.key?(k), "mount entry must include #{k}" }
+
+    realized = run_task_raw(:sandbox_paths, {detail: 'realized', limit: 2})
+    rinv = realized[:realized_mounts]
+    assert rinv[:total] >= rinv[:returned]
+    rentry = rinv[:entries].first
+    %i(device mountpoint filesystem options).each { |k| assert rentry.key?(k), "realized mount entry must include #{k}" }
+  end
+
+  # ---------------- required inputs and failed operations -----------------
+
+  def test_read_and_write_required_inputs_are_enforced_at_the_schema
+    # Phase A finding: missing path/content raise from required-input
+    # enforcement tied to the task input declarations — the exposed schemas
+    # are correct, no dispatch defect.
+    e = assert_raise(ParameterException) { run_task_raw(:read, {}) }
+    assert_include e.message, "Input 'path' is required"
+    e = assert_raise(ParameterException) { run_task_raw(:write, {path: FIXTURES + '/x.txt'}) }
+    assert_include e.message, "Input 'content' is required"
+  end
+
+  def test_invalid_file_operations_mutate_nothing
+    dir = File.join(FIXTURES, 'mutation-dir')
+    FileUtils.mkdir_p(dir)
+
+    e = assert_raise(ParameterException) { run_task_raw(:write, {path: dir, content: 'x'}) }
+    assert_include e.message, 'File is a directory'
+    assert_empty Dir.children(dir), 'rejected write must not touch the directory'
+
+    ungranted = '/definitely/not/granted/new.txt'
+    e = assert_raise(SandboxAccessViolation) { run_task_raw(:write, {path: ungranted, content: 'x'}) }
+    assert_include e.message, 'not write allowed (outside_grants)'
+    refute File.exist?(ungranted), 'denied write must create nothing'
+
+    target = File.join(FIXTURES, 'immutable-target.txt')
+    Open.write(target, "original\n")
+    r = run_task_raw(:precise_edit, {path: target, operation: 'replace',
+                                     selector: 'NOT PRESENT', replacement: 'x',
+                                     expect_matches: 1})
+    assert_equal 'precondition_failed', r[:status].to_s
+    assert_equal false, r[:verification][:changed]
+    assert_equal "original\n", File.read(target), 'failed edit must leave the file untouched'
+  ensure
+    FileUtils.rm_rf(dir)
+    FileUtils.rm_f(File.join(FIXTURES, 'immutable-target.txt'))
+    FileUtils.rm_f('/definitely/not/granted/new.txt')
   end
 end

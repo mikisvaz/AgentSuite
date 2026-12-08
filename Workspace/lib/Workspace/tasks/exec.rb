@@ -1172,8 +1172,8 @@ module Workspace
     end
   end
 
-  #export_exec :bash
-  #export_exec :python
+  export_exec :bash
+  export_exec :python
   export_exec :ruby
   #export_exec :r
 end

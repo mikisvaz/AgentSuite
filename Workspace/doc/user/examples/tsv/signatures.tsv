@@ -1,0 +1,6 @@
+#: :type=:list
+#Signature	Direction	Size	Hits	P-value	Note
+positive	up	120	18	0.04	
+negative	down	80	9	0.62	
+both		200	27	0.01	aggregate of positive and negative
+empty		0	0		not measured; Size and Hits are recorded zeros

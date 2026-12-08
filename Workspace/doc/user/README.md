@@ -8,7 +8,7 @@ Workspace handles ordinary files, command execution and Scout TSV tables. The wo
 | Create or edit text | Use `write` for complete contents, `precise_edit` for an exact selector with a known match count, or `patch` for a multi-hunk diff. ScoutCoder manages registered development resources through its Path kinds. |
 | Run a command or script | Pass a command as `cmd` to `bash`, or pass `code` or a script `file` to `python`, `ruby` or `r`. Inspect `exit_status`, `stdout`/`stderr`, and `failure_kind` when a failure is classified. |
 | Inspect or query a table | Call `tsv_info` with just `file` to inspect its fields. Use `tsv_read` to normalize a source or `tsv_query` to retrieve exact keys. |
-| Diagnose a rejected path | Call `sandbox_paths` with no inputs in the affected context. Check the requested operation against its grant and, for commands, the planned mount destination and mode. |
+| Diagnose a rejected path | Call `sandbox_paths` with `path:` set to the rejected path in the affected context: it reports read/write authorization, the covering grant and, for commands, the planned mount destination and mode. The default lean summary and the paged `detail:` inventories are for broader inspection. |
 
 For example, if a read grant covers `/data/study`, call `read` with `{"path":"/data/study/counts.tsv","file_end":"head","limit":1}`. For a table beginning with a header, the result is the header line. A derived table can be written under the workflow root or another writable grant.
 
@@ -34,7 +34,8 @@ an ordinary dataframe export is already a Scout TSV.
 Workspace provides `tsv_info` for inspection, `tsv_read` for normalization,
 and specialized tools for lookup, editing, metadata, merging, attaching,
 identifier translation and sorting. For creating new tables and interpreting
-their contents, see [TSV.md](TSV.md) and the `workspace-tsv` skill.
+their contents, see [TSV.md](TSV.md) and the `workspace-tsv` skill; executed
+examples and fixtures live in [examples/tsv/](examples/tsv/).
 
 ## What to expect from the tools
 

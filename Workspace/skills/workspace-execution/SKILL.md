@@ -91,6 +91,53 @@ further technical investigation.
   `sandbox_paths` (see the workspace-files skill), and use a path spelling
   the sandbox can see (`failure_kind: 'launch'`).
 
+## Script `file:` versus inline `code:`
+
+- With the explicit `file:` input the child runs the script at that exact
+  path (authorized like any file input): `require_relative` and `__FILE__`
+  resolve relative to the actual script file, so sibling libraries work.
+- With inline `code:` the text is first written to a job-local temporary
+  script under the job's `files_dir`, so `__FILE__` names that temporary
+  location — not your project directory. Any script that imports siblings
+  or records its own location must use `file:`.
+- Every exec result carries `cwd` (the child's working directory),
+  `execution_mode` (`bwrap` or `host_fallback`), the real `exit_status`,
+  and the stream references above.
+- Tool-call success is not the child's success, and zero exit is not proof
+  of a scientific result: read the streams and check the outputs.
+
+## Safe persistent-script iteration
+
+When a script under `tmp/` must keep working across edits, replace it
+deliberately — there is no automatic snapshot or promotion system:
+
+1. Preserve the last working script (e.g. `case.rb` → `case.rb.bak`);
+   never edit it in place while a candidate is being tested.
+2. Syntax-check the candidate first (`ruby -c`, `python -m py_compile`).
+3. Execute the candidate on representative input through `file:` and
+   compare its outputs against the preserved version.
+4. Replace the working script only after the outputs check out.
+
+Keep three different facts apart: a fresh process, a cached task result
+and an actual script execution. Re-invoking a task with identical inputs
+can replay the cached job result; only running the script again executes
+it. ScoutCoder's path lifecycle governs registered development resources;
+an analysis script under `tmp/` is an ordinary file with no registration,
+snapshot or promotion semantics. Test reproduction through the `ruby`
+task from the Workspace root (the result reports its own
+`execution_mode`, `cwd` and `exit_status`):
+
+```json
+{"file": "doc/user/examples/scripts/candidate.rb"}
+```
+
+```ruby
+# doc/user/examples/scripts/candidate.rb
+$LOAD_PATH.unshift __dir__
+require 'cast_lib'
+puts CastLib.up('better')   # → BETTER (exit 0); case.rb.bak → OK
+```
+
 ## Task cheat sheet
 
 | Need | Task |

@@ -12,6 +12,7 @@ line starting with `#:` containing metadata. Multi-valued fields use `|` as the
 default sub-value separator. When producing TSV artifacts for Scout, use its
 native format rather than an unmodified CSV/TSV export. The `workspace-tsv`
 skill describes creation, interpretation and manipulation of these files.
+Executed examples and fixtures live under `doc/user/examples/tsv/`.
 
 The `python` tool adds the `scout` python library to the `PYTHONPATH`. This
 library, defined in `scout-rig`, has some useful helpers to read and write TSV
@@ -62,11 +63,15 @@ Set `recursive` to false for immediate children. The default recurses using a gl
 Read a permitted file and return its contents as text.
 
 Omitting both limits does not fetch an unlimited file; the defaults are 100 lines and a 16 KiB inline ceiling. For line paging, use `file_end: head`, a positive `limit`, and a zero-based `start`. Use `file_end: tail` with `start` to skip lines back from the end. For character paging use head mode. Negative and zero limits are rejected — zero is not an unlimited escape; a selection past the end returns an empty string. A selection over the inline ceiling returns a structured envelope, and `read_window` pages the file from there by byte offset.
+```json
+{"path": "doc/user/README.md", "limit": 20}
+```
+
 
 ## list_directory_page
 List one bounded page of entries from a readable directory as JSON.
 
-Uses the same enumeration as `list_directory` and adds explicit paging fields and a `more` flag, in deterministic order. `page_size` 0 or empty means all entries, preserving the full-array behavior for migrating callers.
+Uses the same enumeration as `list_directory` and adds explicit paging fields and a `more` flag, in deterministic order. `page_size` 0 or empty means all entries, preserving the full-array behavior for migrating callers. Set `relative: true` for a compact form: the result includes the directory itself once as `root`, and `files`, `directories` and `stats` keys carry entry names relative to that root (stats are keyed by the same relative spelling); reconstruct a full path with `File.join(root, entry)`. Omitted or false keeps the absolute-path output exactly, including for programmatic callers. `total_entries` stays a lower bound when the walk stops early, and listings are computed fresh on every call.
 
 ## file_stats
 Return a JSON object describing a readable file or directory.
@@ -81,17 +86,21 @@ Continue a clipped `read` selection by byte offset. `byte_offset` and `max_bytes
 ## search
 Find files containing a literal string and return paths relative to the search directory.
 
-Search walks lazily beneath `path`, skipping ignored directories, and skips compressed and binary files. The default result limit is 10; a `max_results` of 0 returns every match up to the budget. `max_files` (default 200) caps the candidate files examined after filtering directories and ignored paths, and negative values are rejected. The query is never a regular expression. A scan that hits its budget is not a complete negative; use `search_details` for scanned counts and the truncation reason.
+Search walks lazily beneath `path`, skipping ignored directories, and skips compressed and binary files. `path` may also be a single readable regular file: only that file is scanned, its parent directory is never granted or walked, and match paths are reported as the file basename. A nonexistent path, a denied path and a non-regular file root (e.g. a FIFO) are each rejected before any content access. The default result limit is 10; a `max_results` of 0 returns every match up to the budget. `max_files` (default 200) caps the candidate files examined after filtering directories and ignored paths, and negative values are rejected. The query is never a regular expression. A scan that hits its budget is not a complete negative; use `search_details` for scanned counts and the truncation reason. The compact array cannot express completeness metadata.
 
 ## write
 Create or overwrite a writable file with the supplied text and return a confirmation.
 
 Supply the complete contents. For one exact edit to existing text use `precise_edit`. For a ScoutCoder resource managed by a Path kind, use that kind's writing operation.
+```json
+{"path": "tmp/notes.md", "content": "# Heading\nbody text"}
+```
+
 
 ## search_details
 Search contents for a literal string and return detailed matches.
 
-Same literal matching and budgets as `search`, plus an optional relative-path `glob` restricting candidates and `filenames_only` for name matching. Returns paths with 1-based line numbers, bounded snippets, scanned/skipped counts and the truncation reason; budget exhaustion is reported as truncated, never as a complete negative.
+Same literal matching and budgets as `search`, plus an optional relative-path `glob` restricting candidates and `filenames_only` for name matching. Returns paths with 1-based line numbers, bounded snippets, scanned/skipped counts and the truncation reason; budget exhaustion is reported as truncated, never as a complete negative. A single readable regular file may be the root: only that file is scanned, `path` identifies the supplied file, and match paths are its basename (the same relative-spelling convention the `glob` uses for a file root). A binary or oversize file root is skipped and disclosed through the skip counts and truncation reasons.
 
 ## precise_edit
 Edit exact occurrences of a text selector in a writable file and return a verification record.
@@ -122,6 +131,10 @@ Supply `code` or a readable `file`. A supplied file takes precedence and must al
 Run Ruby source or a script and return stdout, stderr and exit status.
 
 Supply `code` or a readable `file`. A supplied file takes precedence and must also be visible to the interpreter. Each call starts a fresh Ruby process.
+```json
+{"file": "tmp/script.rb"}
+```
+
 
 ## r
 Run R source or a script and return stdout, stderr and exit status.
@@ -142,6 +155,10 @@ Takes no inputs and uses the workflow process's local time zone.
 Report the interpreted TSV schema, materialized key counts and candidate entity fields as JSON.
 
 Use delimiter and field options for inspection. Both count fields describe the materialized table and cannot measure duplicate input lines. Reporting is side-effect free: persisting a metadata change is the job of `tsv_set_metadata`.
+```json
+{"file": "results/counts.tsv"}
+```
+
 
 ## tsv_set_metadata
 Persist a metadata change into a TSV source and return the updated table as JSON info.

@@ -632,6 +632,7 @@ module Workspace
     if stats
       info[:stats] = {}
       info[:files].each do |sf|
+        raise ParameterException, "File not found: #{sf}" unless Open.exists?(sf)
         info[:stats][sf] = {
           size: Open.size(sf),
           mtime: Open.mtime(sf)
@@ -648,9 +649,10 @@ module Workspace
   input :directory, :path, 'Readable directory path to enumerate', nil, required: true
   input :recursive, :boolean, 'List recursively', true
   input :stats, :boolean, 'Request size and modification time for listed entries on this page', false
+  input :relative, :boolean, 'Return entry names relative to the listed directory (which is then included once as root) instead of absolute paths; default false keeps absolute paths', false
   input :page, :integer, '1-based page number', 1
   input :page_size, :integer, 'Entries per page; 0 or empty means all entries (migration path to the full-array behavior of list_directory)'
-  task :list_directory_page => :json do |directory, recursive, stats, page, page_size|
+  task :list_directory_page => :json do |directory, recursive, stats, relative, page, page_size|
     raise ParameterException, "Directory is a regular expression" if Regexp === directory
     directory = normalize directory
     raise ParameterException, "Directory not found: #{directory}" unless Open.exists?(directory)
@@ -714,13 +716,35 @@ module Workspace
     info[:more] = page_size ? stopped : false
 
     if stats
+      root = directory == '/' ? '/' : directory.chomp('/')
       info[:stats] = {}
       (info[:files] + info[:directories]).each do |sf|
-        info[:stats][sf] = {
+        # In relative mode stats are keyed by the same relative spelling
+        # as the files/directories entries, so a caller can join entry
+        # and stats without re-deriving paths.
+        key = relative ? sf.sub(%r{\A#{Regexp.escape(root)}/}, '') : sf
+        info[:stats][key] = {
           size: Open.size(sf),
           mtime: Open.mtime(sf)
         }
       end
+    end
+
+    # Compact opt-in form: entry names relative to the listed directory,
+    # plus the root itself once, so full paths reconstruct with
+    # File.join(root, entry). Entry spelling: relative paths with '/'
+    # separators, no leading './' and no root prefix (a child directly
+    # under the root is its bare name; deeper entries keep their
+    # intermediate directories). The paging fields keep their exact
+    # meaning; only the spelling of the entries changes. Omitted/false
+    # keeps the absolute-path output, byte-identical for existing
+    # callers.
+    if relative
+      root = directory == '/' ? '/' : directory.chomp('/')
+      rebase = ->(p) { p.sub(%r{\A#{Regexp.escape(root)}/}, '') }
+      info[:files] = info[:files].collect(&rebase)
+      info[:directories] = info[:directories].collect(&rebase)
+      info[:root] = root
     end
 
     info
@@ -765,48 +789,11 @@ module Workspace
   end
 
   # ---------------------------------------------------------------------
-  # sandbox_paths. realized_mounts is opt-in (verbose).
+  # sandbox_paths.
   # ---------------------------------------------------------------------
-  #input :verbose, :boolean, 'Include the verbose realized_mounts field (the mount table of the reporting process). Default false keeps the lean root/grants/mounts output.', false
-  #task :sandbox_paths_old => :json do |verbose|
-  #  writable = [Workspace.root, Workspace.allowed_paths].flatten.compact.uniq
-  #  readable = Workspace.allowed_read_paths.flatten.compact.uniq
-
-  #  classify = lambda do |paths|
-  #    paths.collect do |p|
-  #      expanded = File.expand_path(p.to_s)
-  #      classify_path(expanded).merge(origin: path_origin(expanded))
-  #    end
-  #  end
-
-  #  bwrap = begin
-  #            find_bwrap
-  #          rescue
-  #            nil
-  #          end
-
-  #  result = {
-  #    root: Workspace.root.to_s,
-  #    pwd: ENV['PWD'] || Dir.pwd,
-  #    pwd_realpath: File.realpath(Dir.pwd),
-  #    home: ENV['HOME'],
-  #    bwrap: bwrap.nil? ? nil : bwrap.to_s,
-  #    note: "File tasks check their input paths against Scout-AI grants. Reads accept writable and read grants. Writes require a writable location. For commands, mounts shows the base bwrap plan with host source, child destination and mode. Command-specific mounts are added at launch. Pass verbose=true to include realized_mounts, the mount table of the reporting process.",
-  #    writable: classify.call(writable),
-  #    readable: classify.call(readable),
-  #    mounts: sandbox_mount_plan.collect do |m|
-  #      {source: m.source, destination: m.destination, mode: m.mode.to_s,
-  #       requested_path: m.requested_path, redirect: m.destination != m.requested_path}
-  #    end,
-  #  }
-
-  #  result[:realized_mounts] = realized_mounts if verbose
-  #  result
-  #end
-
 
   input :detail, :select, 'Diagnostic detail: summary, grants, mounts or realized', :summary, select_options: %w(summary grants mounts realized)
-  input :path, :string, 'Check read/write authorization and base mount coverage for a specific path'
+  input :path, :string, 'Check read/write authorization and base mount coverage for a specific path', nil, nofile: true
   input :filter, :string, 'Only include inventory entries containing this literal substring'
   input :offset, :integer, 'Number of matching inventory entries to skip', 0
   input :limit, :integer, 'Maximum inventory entries to return (maximum 50)', 10
@@ -1156,9 +1143,11 @@ module Workspace
   end
 
   # A relative-path glob restricts candidates: File.fnmatch semantics
-  # against the path RELATIVE to the search root.
+  # against the path RELATIVE to the search root. A single-file root
+  # matches the glob against the file's basename, the same relative
+  # spelling the match results report.
   helper :search_glob_match? do |full, base, glob|
-    rel = full.sub(%r{\A#{Regexp.escape(base)}/?}, '')
+    rel = search_relative(full, base)
     File.fnmatch?(glob, rel, File::FNM_PATHNAME | File::FNM_EXTGLOB)
   end
 
@@ -1205,7 +1194,20 @@ module Workspace
     raise ParameterException, "Empty query string" if query.nil? || query.to_s.empty?
     path = normalize path
     raise ParameterException, "Directory not found: #{path}" unless Open.exists?(path)
-    raise ParameterException, "Not a directory: #{path}" unless Open.directory?(path)
+
+    # Single-file roots (W-02): a regular readable file may be the root.
+    # The normalize above (mode :read) authorized the file ITSELF through
+    # the shared path check — its parent directory is never granted and
+    # never walked. Any other non-directory root (FIFO, socket, device)
+    # is rejected here, before any open, so it can never block.
+    single_file = nil
+    if Open.directory?(path)
+      # directory root — unchanged behavior
+    elsif File.file?(path)
+      single_file = path
+    else
+      raise ParameterException, "Not a regular file or directory: #{path}"
+    end
 
     max_results = max_results.nil? || max_results.to_s.empty? ? SEARCH_DEFAULT_MAX_RESULTS : max_results.to_i
     max_files = max_files.nil? || max_files.to_s.empty? ? SEARCH_DEFAULT_MAX_FILES : max_files.to_i
@@ -1235,9 +1237,24 @@ module Workspace
         nil
       end
     end
+    # The candidate stream: a directory root uses the lazy sorted walk;
+    # a single-file root yields just the authorized file as its only
+    # candidate. Both modes share the candidate body below, so
+    # authorization, glob, budgets and match reporting behave
+    # identically. In single-file mode search_relative(full, path) is
+    # the file's basename — the entry name relative to its containing
+    # directory, the same spelling search_details reports in path.
+    each_candidate = lambda do |&blk|
+      if single_file
+        blk.call(single_file)
+      else
+        search_walk(path, stats, &blk)
+      end
+    end
+
 
     if filenames_only
-      search_walk(path, stats) do |full|
+      each_candidate.call do |full|
         break if max_results > 0 && matches.length >= max_results
         # max_files applies to filename mode too: candidates examined
         # after filtering are capped, and the cap is disclosed.
@@ -1252,7 +1269,7 @@ module Workspace
         matches << {path: search_relative(full, path), kind: :filename, line: nil, snippet: nil}
       end
     else
-      search_walk(path, stats) do |full|
+      each_candidate.call do |full|
         break if max_results > 0 && matches.length >= max_results
         if max_files > 0 && stats[:examined] >= max_files
           truncated_reasons << :max_files
@@ -1331,7 +1348,7 @@ module Workspace
   end
 
   # Array of relative paths — the shape existing callers already use.
-  input :path, :path, 'Root directory to search', nil, required: true
+  input :path, :path, 'Root directory, or a single readable regular file, to search; a file root reports match paths as the file basename', nil, required: true
   input :query, :string, 'Literal string to search for in file contents (never interpreted as a regular expression)', nil, required: true
   input :max_results, :integer, 'Maximum number of results to return', SEARCH_DEFAULT_MAX_RESULTS
   input :max_files, :integer, 'Maximum candidate files to examine AFTER filtering directories and ignored paths (default 200)', SEARCH_DEFAULT_MAX_FILES
@@ -1339,7 +1356,7 @@ module Workspace
     search_run(path, query, max_results, max_files)[:matches].collect { |m| m[:path] }
   end
 
-  input :path, :path, 'Root directory to search', nil, required: true
+  input :path, :path, 'Root directory, or a single readable regular file, to search; a file root reports match paths as the file basename', nil, required: true
   input :query, :string, 'Literal string to search for (never a regular expression)', nil, required: true
   input :glob, :string, 'Optional relative path glob (File.fnmatch semantics against paths relative to the search root) restricting candidates'
   input :filenames_only, :boolean, 'Match the query against file names instead of contents', false

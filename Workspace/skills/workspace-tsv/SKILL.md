@@ -60,11 +60,46 @@ associated values in different fields.
 - When reading outside Scout, distinguish the `#:` preamble from the `#`
   column-name line; strip only the header marker from the latter before
   parsing its field names. Do not discard every `#` line or use the first
-  physical line as the header. Preserve the declared value shape.
+  physical line as the header. Preserve the declared value shape. Pad short
+  data lines at the end against the header; never zip rows against a
+  shifted or reversed field list.
 - For a newly written or unfamiliar table whose interpretation matters,
   inspect it with `tsv_info` using the intended consumer's parsing options
   (defaults for canonical output). Check the key field, fields, type and
   materialized key count. Use `tsv_query` for representative values.
+- Grouping or total rows (e.g. a `both` row totaling `positive` and
+  `negative` constituents) must be selected, never summed over: the total
+  already contains its constituents, so a row sum double-counts. Read one
+  population and check the denominator against its constituents; the
+  grouping relationship is stated by the table (e.g. a note field), not
+  inferred by any generic parser. See
+  `doc/user/examples/tsv/population_check.rb`.
+
+## Executed examples
+
+Runnable copies live in `doc/user/examples/tsv/` with fixtures
+(`signatures.tsv`: `#:` metadata, named fields, trailing blanks, missing
+vs zero, a `both` grouping row; `targets.tsv`: `:double` multivalued
+fields and a duplicate key). Run from the Workspace checkout root:
+
+    ruby doc/user/examples/tsv/read_named_fields.rb
+    # native API: load by declared type, named-field access, missing != zero
+
+    ruby doc/user/examples/tsv/population_check.rb
+    # select 'both' and verify it against positive + negative; shows the
+    # wrong row-sum total (400) for contrast
+
+    python3 doc/user/examples/tsv/read_scalar_tsv.py
+    # plain scalar read outside Scout: marked header, key identity,
+    # trailing blanks, multivalued fields, duplicate keys, casts
+
+Each command regenerates the output shown in `doc/user/TSV.md`. The
+Python example is scoped to small tables: it does not promise universal
+streaming performance or full Scout TSV semantics in Python. For
+duplicate-key merging, identifier translation, persistence, streaming
+traversal or entity integration use the Workspace `tsv_*` tools or the
+Ruby API; inside Scout's Python environment prefer the scout-rig pandas
+interface below over hand-written parsers.
 
 ## Workspace operations
 
@@ -212,6 +247,8 @@ When the interpretation of a generated table matters, `tsv_info` and `tsv_query`
 
 - `Workspace/doc/user/TSV.md` — task-specific options, interpretation, result
   shapes and mutation semantics.
+- `Workspace/doc/user/examples/tsv/` — executed examples with fixtures;
+  each documented command regenerates the output in `TSV.md`.
 - scout-gear `doc/user/ProcessingTabularData.md` — Scout TSV format, types,
   Ruby API, serialization, traversal and joins.
 - `Workspace/README.md` — task reference.

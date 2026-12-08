@@ -28,11 +28,13 @@ class TestWorkspaceFilesystem < Test::Unit::TestCase
     receiver.normalize(path, type)
   end
 
-  def assert_denied(path, type=:read)
+  def assert_denied(path, type=:read, reason='outside_grants')
     verb = type.to_s == 'read' ? 'read' : 'write'
     e = assert_raise(SandboxAccessViolation) { normalize(path, type) }
-    first = "Path #{path} not #{verb} allowed. Allowed paths:"
-    assert_equal first, e.message.lines.first.chomp, e.message
+    expected = "Path #{path} not #{verb} allowed (#{reason}). " \
+               "Workspace root: #{Workspace.root}. " \
+               "Use sandbox_paths to inspect available grants."
+    assert_equal expected, e.message.chomp, e.message
     assert_include e.message, path.to_s
     e
   end
@@ -149,7 +151,7 @@ class TestWorkspaceFilesystem < Test::Unit::TestCase
       assert !File.exist?(File.join(grant, 'a'))
       missing_component = File.join(grant, 'a', 'missing', '..', 'file')
       with_grants(writable: [grant]) do
-        assert_denied(missing_component, :write)
+        assert_denied(missing_component, :write, 'unresolvable')
       end
     end
   end
