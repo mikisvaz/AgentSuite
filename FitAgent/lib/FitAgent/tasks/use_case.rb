@@ -170,7 +170,7 @@ default: :current
   dep :use_case
   input :instructions, :text, "Instructions for the ChatAnalyst, defaults to use case instructions or default instructions"
   input :experiment, :string, "Experiment tag recorded in the report header for cross-repo bookkeeping", "Default"
-  input :endpoint_analyst, :select, 'Endpoint used by the analyst AND forwarded to the use_case dep (fixpoint of the same name)', nil, hidden: true
+  input :endpoint_analyst, :select, 'Endpoint used by the analyst AND forwarded to the use_case dep (fixpoint of the same name)', :default, hidden: true
   extension :md
   task :analyze => :text do |instructions,experiment,endpoint|
     use_case = dependencies.first
@@ -178,9 +178,8 @@ default: :current
     main_chat = sandbox['main.chat']
     analyze_chat = sandbox['analyze.chat']
 
-    analyst = LLM.load_agent :ChatAnalyst
+    analyst = LLM.load_agent :ChatAnalyst, endpoint: endpoint
     analyst.save_file = file('analysis.chat')
-    analyst.endpoint = endpoint if endpoint
     Chat.allow_job use_case
 
     analyst.start
@@ -219,14 +218,25 @@ The Use Case was ran here: #{use_case.file('sandbox')}, and chat file is here: #
 
   export :use_case, :analyze
 
-  dep :analyze, compute: :produce
-  task :bundle => :array do
+  input :skip_analysis, :boolean, 'Do not run the analysis step, just bundle the use_case'
+  dep :use_case
+  dep :analyze do |jobname,options|
+    if options[:skip_analysis]
+      nil
+    else
+      options
+    end
+  end
+  task :bundle => :array do |skip_analysis|
     use_case = step(:use_case)
-    analyze = step(:analyze)
 
     file('use_case.md').write use_case.load
-    file('analyze.md').write analyze.load
     file('log.txt').write use_case.file('log.txt').read
+
+    unless skip_analysis
+      analyze = step(:analyze)
+      file('analyze.md').write analyze.load
+    end
 
     sandbox = Path.setup(use_case.info[:sandbox])
     target = file('files')
