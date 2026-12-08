@@ -33,6 +33,27 @@ Options are carried as `option <name> <value>` lines in the chat file:
 The `work` stage is fed by the three upstream stages: it follows the last
 message of the `request` segment, the last message of the `search` segment
 when the search stage ran, and the last message of the `plan` segment. The
-worker prompt then asks the agent to follow the plan, citing the plan step
-it executes and logging deviations from it. The final `ask` stage follows
-the full segments of `request`, `plan` and `work` to elaborate the report.
+worker prompt asks the agent to use the plan as a proposed execution
+strategy, adapting it to the request's requirements and constraints, and
+to close with a completion response that hands off to the final report:
+the outcome status (completed, partial, blocked or failed, with the
+remaining requirement when not completed), the deliverables and findings
+with references to artifacts and execution receipts, the checks and
+decisions actually observed — stating explicitly any required check or
+gate that did not run, since a gate such as a requested review closes
+only when its actual result was received and understood — and the
+limitations and continuation. A short status line plus handoff is enough
+for a trivial task.
+
+## How the ask stage builds the final report
+
+The `ask` stage follows the `request` segment — the original request with
+its constraints — plus the terminal message of the `plan` segment and the
+terminal completion message of the `work` segment, with the chat's tool
+roles removed and tool-call traces cleared, and runs the `User` agent with
+tools disabled. The report is elaborated from the executed work completion
+response and any explicitly supplied authoritative results; plan segments
+and proposals are context, not proof that work ran. Exact figures,
+qualifiers, decision status and verified-versus-unchecked distinctions
+are preserved, and the report does not claim to have reopened files or
+independently verified the work.
