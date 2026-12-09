@@ -1,6 +1,6 @@
 ---
 name: workspace-tsv
-description: "Read, create, inspect, normalize and manipulate Scout TSV files, including computational results, evidence tables, identifier mappings and TSV/CSV inputs. Use when writing a new .tsv artifact, exporting a dataframe for Scout, reading # or #: headers, handling keyed rows or pipe-separated values, or using Workspace tsv_* tools (info, read, query, edit, set_metadata, merge, attach, translate, sort)."
+description: "Read, create, inspect, normalize and manipulate Scout TSV files, including computational results, evidence tables, identifier mappings and TSV/CSV inputs. Use when writing a new .tsv artifact, exporting a dataframe for Scout, reading # or #: headers, handling keyed rows or pipe-separated values, or using Workspace tsv_* tools (info, read, query, edit, merge, attach, translate, sort)."
 ---
 
 # Working with Scout TSVs
@@ -23,6 +23,10 @@ begins with `#`, immediately before the key-field name. An optional `#:`
 metadata preamble comes before it. Declare the intended type for new
 outputs; preserve applicable namespace and other metadata when transforming
 existing tables. Use actual tabs, not the literal characters `\\t`.
+Separate metadata options with `#`, not spaces:
+`#: :type=:single#:cast=:to_f`. Spaces within values are valid, e.g.
+`#: :namespace=My Scientific Project#:type=:list`. Invalid native types
+raise an exception; Workspace never rewrites the header to repair it.
 
 | Type | Shape of value for one key |
 |---|---|
@@ -39,7 +43,12 @@ GO:0000278	CDK1|CCNB1	2.4|1.8
 
 The default sub-value separator is `|`; the second example represents
 `[["CDK1", "CCNB1"], ["2.4", "1.8"]]`. Preserve correspondence between
-associated values in different fields.
+associated values in different fields. A type is a value-shape vocabulary,
+not a uniqueness statement: repeated physical records merge under the key
+while parsing (`single` and `list` are last-wins), so `single` does not mean unique keys
+and `double` does not mean duplicate records. A `single` interpretation over
+several physical value fields keeps only the first field; `tsv_read` rejects
+that materialization — select one field or use `source_type: "list"` to reinterpret the physical source.
 
 ## Creating and reading files
 
@@ -103,11 +112,18 @@ interface below over hand-written parsers.
 
 ## Workspace operations
 
-`tsv_info` and `tsv_read` accept source interpretation options such as
-`sep`, `sep2`, `header_hash`, `type`, `key_field` and `fields`.
-Use `tsv_read` to normalize noncanonical sources before passing them to
-downstream tasks. For an ordinary unmarked header use `header_hash: ''`.
-If the source is quoted CSV, use a CSV-aware reader when required.
+`tsv_info`, `tsv_read` and `tsv_query` use native Scout interpretation.
+`source_type` overrides physical source parsing; `type` converts the result.
+Omit both for source metadata/native defaults. A wrongly declared `single`
+with several physical fields needs `source_type: "list"`, not merely
+`type: "list"`. Use `tsv_info(schema_only: true)` for inexpensive native
+TSV schema inspection; full inspection reports input-record and materialized
+key counts plus bounded width diagnostics. `schema_ambiguity` warns about
+scalar projection. Use `tsv_read` to normalize noncanonical inputs, with
+`unmarked_header: true` for an ordinary unmarked TSV header or `sep: ','`
+for CSV. `source_type` and `sep2` are TSV-only. Native canonical TSV cannot
+represent tabs/newlines inside cells or literal pipes inside multi-valued
+sub-values: use an explicit transformation instead of silently losing data.
 
 | Need | Task |
 |---|---|
@@ -115,7 +131,7 @@ If the source is quoted CSV, use a CSV-aware reader when required.
 | Normalize, project or select records | `tsv_read` |
 | Fetch exact keys in request order | `tsv_query` |
 | Replace a cell or row | `tsv_edit` |
-| Persist metadata or type changes | `tsv_set_metadata` |
+| Save a reinterpreted or re-annotated table | `tsv_read` + `copy` (read-and-save) |
 | Combine compatible keyed tables | `tsv_merge` |
 | Attach right-side fields by explicit matching fields | `tsv_attach` |
 | Translate identifiers with a mapping file | `tsv_translate` |
@@ -132,11 +148,24 @@ and appropriate for the data.
 
 ## Mutations and results
 
-`tsv_edit` and `tsv_set_metadata` rewrite the source on success. They
-require a writable regular non-symlink file and writable parent directory;
-normalize CSV first. The other TSV tasks do not mutate their inputs.
-A parse override (`type`, `key_field`, `fields`) is not by itself a
-persistent change; metadata mutation may bake a projection into the source.
+`tsv_edit` is a live logical edit of an already canonical, uncompressed TSV
+with one physical record per key. It refuses ambiguous or ragged rectangular
+schemas, blank records, duplicates, symlinks and hardlinks. `type` only
+asserts the existing type. Native serialization can change formatting;
+normalize first with `tsv_read` when necessary. It is
+declared `export_exec`: it runs live on every call, so an identical
+re-request after the source was externally restored re-applies the write
+instead of replaying a cached success. New calls persist no job record, and
+`return_path` yields a temporary file carrying the updated table. The
+other TSV tasks do not mutate their inputs. Metadata and type changes use
+the read-and-save pattern: read with `tsv_read` under the wanted
+interpretation and output annotation, request `return_path: true`, and
+`copy` the persisted product where it is needed. A parse override (`source_type`,
+`key_field`, `fields`) is an input interpretation; `type` converts the result; output annotation
+(`namespace`, `identifiers`, `new_key_field`, `rename_fields`) is written
+into the saved product only — neither ever rewrites the source. Materializing
+`single` over more than one effective value field is rejected; select one
+field or reinterpret an incorrect declaration with `source_type`.
 
 `identifiers` associates mapping metadata; actual translation requires
 `tsv_translate`. TSV-producing tasks return text; use the harness-level

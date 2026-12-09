@@ -27,15 +27,20 @@ DEFAULT_FIXTURES = [HERE / "signatures.tsv", HERE / "targets.tsv"]
 def parse_metadata(text):
     """Best-effort parse of one '#:' directive line into a dict.
 
-    Scout writes space-separated options on the line, e.g.
-    '#: :type=:single :cast=:to_f'; a bare ':key' flag carries no '='.
+    Scout separates option pairs with #, e.g.
+    '#: :type=:single#:cast=:to_f'; a bare ':key' flag carries no '='.
+    Spaces inside values are not separators. This is a small example,
+    not a full implementation of IndiferentHash deserialization.
     """
     options = {}
-    for token in text.split():
+    for token in text.strip().split("#"):
         token = token.lstrip(":")
         if "=" in token:
             key, value = token.split("=", 1)
-            options[key] = value.lstrip(":")
+            value = value.lstrip(":")
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\'\"":
+                value = value[1:-1]
+            options[key] = value
         elif token:
             options[token] = True
     return options
@@ -124,6 +129,10 @@ def read_scout_tsv(path, sep="\t", sep2="|"):
 
             key, values = cells[0], cells[1:]
             table_type = metadata.get("type", ":list").lstrip(":")
+            if table_type not in {"single", "list", "double"}:
+                raise ValueError(f"Unsupported TSV type {table_type!r}; use # between metadata options and native Scout for flat tables")
+            if table_type == "single" and len(fields) != 1:
+                raise ValueError("single TSV must declare one value field in this example; reinterpret with native Scout")
             if table_type == "double":
                 # A wholly empty cell stays missing; otherwise split into
                 # sub-values on sep2.

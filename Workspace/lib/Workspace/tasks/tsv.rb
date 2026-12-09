@@ -1,7 +1,7 @@
 require 'json'
 require 'tempfile'
 require 'scout'
-require 'stringio'
+require 'csv'
 require 'Workspace/mutation'
 
 module Workspace
@@ -46,17 +46,28 @@ module Workspace
       {'true' => true, 'false' => false, 'concat' => :concat}.fetch(value.to_s)
     end
 
-    def open_options(type:, key_field:, fields:, sep:, sep2:, header_hash:, merge: nil,
-                     one2one: false, identifiers: nil, namespace: nil, field: nil, cast: nil)
-      options = {sep: sep, sep2: sep2, header_hash: header_hash, one2one: one2one, persist: false}
+    # Omitted options are omitted from the native call, not materialized as
+    # Workspace defaults. Empty header_hash is meaningful to the native parser.
+    def open_options(type: nil, source_type: nil, key_field: nil, fields: nil,
+                     sep: nil, sep2: nil, header_hash: nil, merge: nil,
+                     one2one: nil, field: nil, cast: nil, unmarked_header: false)
+      type!(type); type!(source_type)
+      options = {persist: false}
+      if !optional(field)
+        raise ParameterException, 'Use field or fields, not both' unless optional(fields)
+        fields = [field]
+        type = :single if optional(type)
+      end
       options[:type] = type.to_sym unless optional(type)
+      options[:source_type] = source_type.to_sym unless optional(source_type)
       options[:key_field] = key_field unless optional(key_field)
       options[:fields] = fields unless optional(fields)
+      options[:sep] = sep unless optional(sep)
+      options[:sep2] = sep2 unless optional(sep2)
+      options[:header_hash] = unmarked_header ? '' : header_hash unless header_hash.nil? && !unmarked_header
       options[:merge] = merge_option(merge) unless merge_absent?(merge)
-      options[:identifiers] = identifiers unless optional(identifiers)
-      options[:namespace] = namespace unless optional(namespace)
-      options[:cast] = cast.to_sym unless optional(cast)
-      options[:field] = field unless optional(field)
+      options[:one2one] = one2one unless one2one.nil?
+      options[:cast] = cast!(cast) unless optional(cast)
       options
     end
 
@@ -119,8 +130,7 @@ module Workspace
       resolve_field(table, name)
     end
 
-    def rename_metadata!(table, key_name: nil, field_names: nil, namespace: nil, identifiers: nil,
-                         cast: nil, type: nil)
+    def rename_metadata!(table, key_name: nil, field_names: nil, namespace: nil, identifiers: nil)
       unless optional(key_name)
         raise ParameterException, 'key field name cannot be empty' if key_name.to_s.empty?
         raise duplicate_label_error(key_name.to_s, Array(table.fields).map(&:to_s)) if Array(table.fields).map(&:to_s).include?(key_name.to_s)
@@ -135,12 +145,6 @@ module Workspace
       end
       table.namespace = namespace unless optional(namespace)
       table.identifiers = identifiers unless optional(identifiers)
-      table.cast = cast!(cast) unless optional(cast)
-      unless optional(type)
-        target_type = type.to_sym
-        raise ParameterException, 'type must be single, list, flat, or double' unless TYPES.include?(target_type.to_s)
-        table = table.public_send("to_#{target_type}") unless table.type.to_sym == target_type
-      end
       table
     end
 
@@ -152,26 +156,32 @@ module Workspace
       value.is_a?(Array) ? value.map { |item| copy(item) } : value
     end
 
-    def clone_table(table)
-      metadata = table.annotation_hash.reject { |name, _| name.to_sym == :filename }
-      result = TSV.setup({}, metadata)
-      table.each { |key, value| result[key] = copy(value) }
-      result
+    # Tables opened here are task-local. Native serialization takes annotation
+    # overrides without copying all rows or mutating the source object.
+    def canonical_render(table, keys: nil, check_values: true)
+      [table.key_field, *Array(table.fields)].compact.each { |name| check_cell_text(name, multivalue: false) }
+      validate_renderable!(table, keys: keys) if check_values
+      options = {preamble: true, sep: "\t", sep2: '|', header_hash: '#', filename: nil}
+      options[:keys] = keys unless keys.nil?
+      table.to_s(options).to_s
     end
 
-    def right_replacement(left, right)
-      result = clone_table(left)
-      right.each { |key, value| result[key] = copy(value) }
-      result
-    end
-
-    def render(table, sep: "\t", sep2: '|', header_hash: '#')
-      clean = clone_table(table)
-      clean.to_s(preamble: true, sep: sep, sep2: sep2, header_hash: header_hash).to_s
-    end
-
-    def canonical_render(table)
-      render(table, sep: "\t", sep2: '|', header_hash: '#')
+    # Native TSV has no CSV-style escaping for embedded column delimiters or
+    # inner separators. Check only inputs/transformations that can introduce
+    # such values; never silently serialize them into a different shape.
+    def validate_renderable!(table, keys: nil)
+      multi = %i[flat double].include?(table.type.to_sym)
+      validate = lambda do |key, values|
+        check_cell_text(key, multivalue: false)
+        Array(values).flatten.each { |value| check_cell_text(value, multivalue: multi) }
+      end
+      table.with_unnamed do
+        if keys
+          keys.each { |key| validate.call(key, table[key]) }
+        else
+          table.each { |key, values| validate.call(key, values) }
+        end
+      end
     end
 
     def replace_source!(path, text)
@@ -201,39 +211,10 @@ module Workspace
       raise ParameterException, "Could not atomically update TSV source #{path}: #{e.message}"
     end
 
-    # ---------------------------------------------------------------
-    # Authorization. Reading and rewriting a source must both go
-    # through the shared Workspace read/write policy (normalize)
-    # BEFORE the file is opened, not just before the rename.
-    # ---------------------------------------------------------------
-
-    def read_input!(path, what: 'TSV file')
-      file!(path)
-      normalize(path, :read)
-    end
-
-    # Authorize a mutation (rewrite in place) before any tempfile is created.
-    def authorize_mutation!(path)
-      normalize(path, :write)
-      path
-    end
-
-    # A metadata value that is only ever recorded (never opened) needs no
-    # authorization; an identifier mapping that will actually be READ does.
-    def identifier_read!(identifiers)
-      return nil if optional(identifiers)
-      read_input!(identifiers, what: 'identifier mapping')
-    end
-
-    # Persisted rewrites of a CSV source must round-trip through real CSV
-    # quoting. Scout's TSV dumper has no CSV mode, so the combination
-    # (CSV source + in-place mutation) is rejected instead of corrupt.
-    def reject_csv_mutation!(file, sep)
-      raise ParameterException, 'In-place mutation of a CSV source is unsupported (Scout renders TSV, not quoted CSV). Normalize it first with tsv_read.' if csv_source?(file, sep)
-    end
-
-    def csv_source?(file, sep)
-      sep.to_s == ',' || file.to_s.end_with?('.csv')
+    # In-place editing is limited to already canonical, uncompressed TSVs.
+    def reject_csv_mutation!(file, sep = nil)
+      raise ParameterException, 'In-place CSV mutation is unsupported; normalize with tsv_read first' if sep == ',' || file.to_s.match?(/\.csv(?:\.(?:gz|bgz|zip))?\z/i)
+      raise ParameterException, 'Compressed TSV mutation is unsupported; normalize with tsv_read first' if Open.compressed?(file.to_s)
     end
 
     def scalar?(value)
@@ -250,9 +231,9 @@ module Workspace
     # Row values in the JSON branch must round-trip through the physical
     # rendering: tabs and newlines cannot be stored, and the inner separator
     # would silently change the row's shape, so they are rejected.
-    def check_cell_text(value)
+    def check_cell_text(value, multivalue: true)
       raise ParameterException, 'row values cannot contain tabs or newlines' if value.to_s.match?(/[\t\r\n]/)
-      raise ParameterException, "row values cannot contain the inner separator '|'" if value.to_s.include?('|')
+      raise ParameterException, "row values cannot contain the inner separator '|'" if multivalue && value.to_s.include?('|')
     end
 
     def json_row(text)
@@ -265,11 +246,11 @@ module Workspace
       case type.to_sym
       when :single
         raise ParameterException, 'single TSV row must be one scalar' unless scalar?(row)
-        check_cell_text(row)
+        check_cell_text(row, multivalue: false)
         row.nil? ? nil : row.to_s
       when :list
         raise ParameterException, "list row must contain #{fields} scalar fields" unless row.is_a?(Array) && row.length == fields && row.all? { |v| scalar?(v) }
-        row.each { |v| check_cell_text(v) }
+        row.each { |v| check_cell_text(v, multivalue: false) }
         stringify(row)
       when :flat
         raise ParameterException, 'flat row must be an array of scalar values' unless row.is_a?(Array) && row.all? { |v| scalar?(v) }
@@ -284,36 +265,191 @@ module Workspace
       end
     end
 
-    # Physical input records behind a materialized table (dupes collapse via
-    # merge; separators may make one record out of many values). Lines starting
-    # with the current header marker are metadata, not records. This is a
-    # heuristic count: quoted embedded newlines (CSV) are not handled.
-    def source_records(path, header_hash: '#')
-      marker = header_hash.to_s
-      count = 0
-      File.open(path.to_s, 'r').each_line { |line| count += 1 unless marker != '' && line.start_with?(marker) }
-      count
-    rescue StandardError
-      nil
-    end
-
-    # Standard prepared Scout TSV: zero or more #: preamble lines and one
-    # #-marked column header. Read no data records in schema-only mode.
-    def prepared_header(io, limit = 64 * 1024)
-      header = +''.b
-      loop do
-        line = io.gets("\n", limit - header.bytesize + 1)
-        raise ParameterException, 'Expected a prepared #-marked TSV header' unless line && line.start_with?('#')
-        header << line.b
-        raise ParameterException, 'TSV header exceeds 64 KiB; inspect with read' if header.bytesize > limit
-        return header unless line.start_with?('#:')
-      end
-    end
-
     def bounded_keys(keys)
       keys = Array(keys).map(&:to_s)
       raise ParameterException, "query is capped at #{QUERY_KEY_LIMIT} keys; request a subset" if keys.length > QUERY_KEY_LIMIT
       keys
+    end
+
+    # Native header parsing reads only the leading header and first record.
+    # Compression and metadata grammar belong to Open/TSV, not Workspace.
+    def header_facts(path, options)
+      if options[:sep] == ','
+        names = Open.open(path) { |io| CSV.new(io, col_sep: ',').shift }
+        return {annotation_type: nil, key_field: names&.first, value_fields: names&.drop(1),
+                sep: ',', header_hash: '', csv: true}
+      end
+      header = TSV.parse_header(path, **options.slice(:sep, :header_hash))
+      declared = header[:options] || {}
+      if options[:sep] && declared[:sep] && options[:sep] != declared[:sep]
+        raise ParameterException, 'Explicit sep conflicts with the native header separator; use the declared separator'
+      end
+      {annotation_type: declared[:type], key_field: header[:key_field],
+       value_fields: header[:fields] && Array(header[:fields]).map(&:to_s),
+       sep: declared[:sep] || options[:sep] || "\t", sep2: options[:sep2] || declared[:sep2] || '|',
+       header_hash: options.fetch(:header_hash, '#'), declared_options: declared}
+    end
+
+    def effective_types(facts, options)
+      result = [options[:type], options[:source_type], facts[:annotation_type], :double].find { |v| !v.nil? }
+      source = [options[:source_type], facts[:annotation_type], result].find { |v| !v.nil? }
+      [TSV.validate_parse_type(source, source: true), TSV.validate_parse_type(result)]
+    end
+
+    def effective_value_fields(facts, options)
+      return Array(options[:fields]).map(&:to_s) if options.key?(:fields)
+      fields = facts[:value_fields]
+      return nil unless fields
+      key = options[:key_field]
+      return fields if optional(key) || key.to_s == 'key' || key.to_s == facts[:key_field].to_s
+      [facts[:key_field], *fields].reject { |name| name.to_s == key.to_s }
+    end
+
+    # Detect loss caused by EITHER physical interpretation or output shape.
+    # A legitimate native conversion of a real scalar table remains valid.
+    def single_ambiguity(facts, options)
+      source, result = effective_types(facts, options)
+      fields = effective_value_fields(facts, options)
+      return nil unless fields && fields.length > 1 && [source, result].include?(:single)
+      {source_type: source, materialized_type: result, physical_value_fields: facts[:value_fields]&.length,
+       effective_value_fields: fields.length, retained_field: fields.first,
+       dropped_fields: fields.drop(1).first(12), dropped_field_count: fields.length - 1,
+       note: 'type single keeps one scalar per key; select exactly one field, or use source_type: list to reinterpret a wrongly declared source'}
+    end
+
+    def reject_lossy_single!(facts, options)
+      ambiguity = single_ambiguity(facts, options)
+      return unless ambiguity
+      raise ParameterException, "type single keeps one scalar per key, but this interpretation selects #{ambiguity[:effective_value_fields]} fields. Select exactly one value field (fields: [...]) or use source_type: list for an incorrectly declared source."
+    end
+
+    # All TSV readers share the native contract. Inspectors can describe a
+    # suspicious single projection instead of refusing it. Native parsing
+    # validates types and performs selection, casting, conversion and merge.
+    def open_table(path, options = {}, facts: nil, inspect_only: false, schema_only: false)
+      facts ||= header_facts(path, options)
+      source_kind, = effective_types(facts, options)
+      if source_kind == :flat && (options[:fields] || options[:key_field]) && options[:sep] != ','
+        raise ParameterException, 'Named-field selection or rekeying is unsupported for a flat source; reinterpret with source_type if physical columns are meaningful'
+      end
+      reject_lossy_single!(facts, options) unless inspect_only
+      if options[:sep] == ','
+        raise ParameterException, 'schema_only is for TSV headers; CSV requires native CSV inspection' if schema_only
+        return open_csv(path, options, facts)
+      end
+      opts = {persist: false}.merge(options)
+      opts[:head] = 0 if schema_only
+      TSV.open(path, opts)
+    end
+
+    # Native CSV ingest is separate from the TSV grammar. Keep the small
+    # adapter for native CSV's lack of merge:false, single-field projection
+    # before scalar conversion, and nil-safe cast metadata. Do not parse CSV
+    # with line.split or apply an inner separator to physical CSV cells.
+    def open_csv(path, options, facts)
+      raise ParameterException, 'source_type applies to TSV, not CSV; use type for the CSV result' if options[:source_type]
+      raise ParameterException, 'merge=false is unsupported for CSV input by TSV.csv' if options[:merge] == false
+      raise ParameterException, 'sep2 applies to TSV, not CSV' if options[:sep2]
+      target = options[:type] || :double
+      selected_fields = effective_value_fields(facts, options) || []
+      requested_key = options[:key_field] || facts[:key_field]
+      projection = requested_key != facts[:key_field] || options.key?(:fields)
+      if projection && options[:one2one]
+        raise ParameterException, 'one2one CSV field/key reordering is unsupported'
+      end
+      # Native CSV :flat uses zip_new (nested values); use the native
+      # double container and flatten through the ordinary conversion instead.
+      # For single, a list parse preserves last-wins scalar duplicate policy.
+      parse_type = case target
+                   when :single then :list
+                   when :flat then :double
+                   else target
+                   end
+      parsed = Open.open(path) { |io| TSV.csv(io, headers: true, type: parse_type, col_sep: ',') }
+      table = projection ? parsed.reorder(requested_key, selected_fields, merge: options.fetch(:merge, true), type: parse_type) : parsed
+      if table.type != target
+        table = table.public_send("to_#{target}")
+        table.fields = selected_fields.first(1) if target == :single || target == :flat
+      end
+      if options[:cast]
+        # TSV.csv casts with value.send and does not preserve cast annotation;
+        # native cast_value handles nil and nested values consistently.
+        table.with_unnamed do
+          table.keys.each { |key| table[key] = TSV.cast_value(table[key], options[:cast]) }
+        end
+        table.cast = options[:cast]
+      end
+      table
+    end
+
+    # One streaming diagnostic pass. For compressed TSV, count decompressed
+    # records, not compressed byte newlines. For CSV, use the actual CSV
+    # record iterator (quoted newlines are part of a field). Only retain a
+    # bounded number of examples, even on entirely ragged input.
+    def record_profile(path, facts, example_limit: 5)
+      expected = facts[:value_fields] && facts[:value_fields].length + 1
+      count = mismatches = blank_lines = 0
+      examples = []
+      check_width = expected && facts[:annotation_type].to_s != 'flat'
+      add = lambda do |width, position|
+        count += 1
+        if check_width && width != expected
+          mismatches += 1
+          examples << position.merge(columns: width) if examples.length < example_limit
+        end
+      end
+      Open.open(path) do |io|
+        if facts[:csv]
+          csv = CSV.new(io, col_sep: ',')
+          csv.shift
+          csv.each { |row| add.call(row.length, {record_number: count + 1}) }
+        else
+          leading = true
+          io.each_line.with_index(1) do |line, number|
+            if leading
+              if facts[:header_hash] == ''
+                leading = false
+                next
+              elsif line.start_with?(facts[:header_hash])
+                next
+              end
+              leading = false
+            end
+            line = line.chomp
+            if line.empty?
+              blank_lines += 1
+              next
+            end
+            add.call(line.split(facts[:sep], -1).length, {line_number: number})
+          end
+        end
+      end
+      width = if !check_width
+                {status: 'unsupported', reason: expected ? 'flat values have variable physical width' : 'no column header for a width reference'}
+              elsif mismatches.zero?
+                {status: 'consistent', checked_lines: count, header_columns: expected}
+              else
+                {status: 'inconsistent', checked_lines: count, header_columns: expected,
+                 mismatched_lines: mismatches, examples: examples}
+              end
+      {physical_input_records: count, row_width_check: width, blank_lines: blank_lines}
+    end
+
+    def assert_editable!(file, facts, expected_type)
+      reject_csv_mutation!(file)
+      source, = effective_types(facts, {})
+      unless optional(expected_type) || expected_type.to_sym == source
+        raise ParameterException, 'tsv_edit type asserts the existing type; normalize with tsv_read before editing a different representation'
+      end
+      unless facts[:key_field] && facts[:value_fields] && facts[:sep] == "\t" && facts[:sep2] == '|'
+        raise ParameterException, 'tsv_edit requires a canonical #-headed TSV; normalize with tsv_read first'
+      end
+      reject_lossy_single!(facts, {})
+      profile = record_profile(file, facts)
+      if profile[:blank_lines] > 0 || profile[:row_width_check][:status] == 'inconsistent'
+        raise ParameterException, 'tsv_edit refuses blank or inconsistent-width records; normalize with tsv_read first'
+      end
+      profile[:physical_input_records]
     end
 
   end
@@ -323,168 +459,131 @@ module Workspace
   # materialized input before the file is opened, and on the source again
   # with :write before any rewrite.
 
-  input :file, :file, 'TSV file path', nil, required: true
-  input :key_field, :string, 'Source column to index by (input interpretation only; the reported key_field is the actual label)', nil
+  input :file, :file, 'TSV or CSV file path', nil, required: true
+  input :key_field, :string, 'Source column to index by', nil
   input :fields, :array, 'Select value fields', nil
-  input :type, :string, 'Source table type: single, list, flat or double', nil
-  input :sep, :string, 'Column separator', "\t"
-  input :sep2, :string, 'Multi-value separator', '|'
-  input :header_hash, :string, 'Header marker', '#'
-  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
-  input :one2one, :boolean, 'Use Scout one2one behavior', false
-  input :schema_only, :boolean, 'Read only a prepared #-marked TSV header; omit row counts', false
+  input :type, :string, 'Result type: single, list, flat or double; omit to preserve the interpreted source type', nil
+  input :sep, :string, 'Column separator (comma selects CSV); omit for native defaults', nil
+  input :sep2, :string, 'Multi-value separator; omit for native defaults', nil
+  input :header_hash, :string, 'Header marker; omit for native #', nil
+  input :merge, :select, 'Duplicate-key merge: true, false, concat; omit for native policy', nil, select_options: %w(true false concat)
+  input :one2one, :boolean, 'Use Scout one2one behavior; omit for native policy', nil
+  input :schema_only, :boolean, 'Inspect native TSV header and interpreted schema, without row counts (not CSV)', false
   input :registered_formats, :boolean, 'Include full entity-format registry (otherwise only relevant field candidates)', false
-  task tsv_info: :json do |file, key_field, fields, type, sep, sep2, header_hash, merge, one2one, schema_only, registered_formats|
-    TSVTasks.type!(type)
+  input :source_type, :string, 'Override physical TSV interpretation (e.g. list for wrongly declared single)', nil
+  input :field, :string, 'Convenience single-field selection; do not combine with fields', nil
+  input :cast, :string, 'Cast values: to_i or to_f', nil
+  input :unmarked_header, :boolean, 'Use first ordinary TSV line as column header', false
+  task tsv_info: :json do |file, key_field, fields, type, sep, sep2, header_hash, merge, one2one, schema_only, registered_formats, source_type, field, cast, unmarked_header|
     file = normalize(file, :read)
     TSVTasks.file!(file)
-    open_options = TSVTasks.open_options(type: type, key_field: key_field, fields: fields, sep: sep, sep2: sep2, header_hash: header_hash, merge: merge, one2one: one2one)
-    table = if schema_only
-      raise ParameterException, 'schema_only requires a prepared #-marked TSV' unless sep == "\t" && header_hash == '#' && !Open.compressed?(file)
-      header = File.open(file, 'rb') { |io| TSVTasks.prepared_header(io) }
-      TSV.open(StringIO.new(header), open_options)
-    elsif sep == ','
-      csv = TSV.csv(file, headers: true, type: (type || :double).to_sym, col_sep: sep)
-      if !TSVTasks.optional(key_field) || !TSVTasks.optional(fields)
-        selected_fields = TSVTasks.optional(fields) ? csv.fields : Array(fields).map(&:to_s)
-        selected_key = TSVTasks.optional(key_field) ? csv.key_field : key_field.to_s
-        csv = csv.reorder(selected_key, selected_fields, one2one: one2one, merge: TSVTasks.merge_option(merge), type: (type || :double).to_sym)
-      end
-      csv
-    else
-      TSV.open(file, open_options)
-    end
+    opts = TSVTasks.open_options(type: type, source_type: source_type, key_field: key_field, fields: fields,
+      sep: sep, sep2: sep2, header_hash: header_hash, merge: merge, one2one: one2one, field: field, cast: cast, unmarked_header: unmarked_header)
+    facts = TSVTasks.header_facts(file, opts)
+    table = TSVTasks.open_table(file, opts, facts: facts, inspect_only: true, schema_only: schema_only)
+    source_kind, = TSVTasks.effective_types(facts, opts)
     keys = schema_only ? nil : table.keys.length
     value_fields = table.fields || []
     result = {key_field: table.key_field, fields: value_fields, type: table.type, cast: table.cast,
-     namespace: table.namespace, identifiers: table.identifiers,
-     counts_computed: !schema_only, source_rows: keys, unique_keys: keys,
-     physical_input_records: schema_only ? nil : TSVTasks.source_records(file, header_hash: header_hash),
-     entity_field_candidates: value_fields.select { |name| Entity.formats.include?(name) }}
+      namespace: table.namespace, identifiers: table.identifiers, declared_type: facts[:annotation_type],
+      source_type: facts[:csv] ? nil : source_kind, physical_key_field: facts[:key_field], physical_value_fields: facts[:value_fields],
+      counts_computed: !schema_only, source_rows: keys, unique_keys: keys,
+      physical_input_records: nil, entity_field_candidates: value_fields.select { |name| Entity.formats.include?(name) }}
+    ambiguity = TSVTasks.single_ambiguity(facts, opts)
+    result[:schema_ambiguity] = ambiguity if ambiguity
+    result.merge!(TSVTasks.record_profile(file, facts)) unless schema_only
     result[:registered_entity_formats] = Entity.formats.keys if registered_formats
     result
   end
   export :tsv_info
 
-  input :file, :file, 'TSV file', nil, required: true
+  input :file, :file, 'TSV or CSV source (never modified)', nil, required: true
   input :keys, :array, 'Exact keys to retain, empty means all', []
-  input :key_field, :string, 'Source column to index by (input interpretation; does not rename)', nil
+  input :key_field, :string, 'Source column to index by (does not rename)', nil
   input :fields, :array, 'Select value fields', nil
-  input :type, :string, 'Override source TSV type; omit to use source metadata/native default', nil
-  input :sep, :string, 'Column separator', "\t"
-  input :sep2, :string, 'Multi-value separator', '|'
-  input :header_hash, :string, 'Header marker; empty disables it', '#'
+  input :type, :string, 'Result type: single, list, flat or double; omit to preserve the interpreted source type', nil
+  input :sep, :string, 'Column separator (comma selects CSV); omit for native defaults', nil
+  input :sep2, :string, 'Multi-value separator; omit for native defaults', nil
+  input :header_hash, :string, 'Header marker; omit for native #', nil
   input :cast, :string, 'Cast parsed values: to_i or to_f', nil
   input :select, :string, 'Scout selection option', nil
-  input :grep, :string, 'Scout grep option', nil
-  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
-  input :one2one, :boolean, 'Use Scout one2one behavior', false
-  input :field, :string, 'Scout convenience field option', nil
+  input :grep, :string, 'Regex matching an interpreted key or value', nil
+  input :merge, :select, 'Duplicate-key merge: true, false, concat; omit for native policy', nil, select_options: %w(true false concat)
+  input :one2one, :boolean, 'Use Scout one2one behavior; omit for native policy', nil
+  input :field, :string, 'Convenience single-field selection; do not combine with fields', nil
   input :identifiers, :file, 'Identifier mapping path metadata (recorded only; not opened by this task)', nil
-  input :namespace, :string, 'TSV namespace metadata', nil
+  input :namespace, :string, 'Output TSV namespace metadata', nil
   input :new_key_field, :string, 'Output label for the key column (renames the header, never the keys)', nil
   input :rename_fields, :array, 'Output labels for the value fields, in order', nil
-  input :persist, :boolean, 'Use parser/cache persistence', false
+  input :persist, :boolean, 'Use native parser persistence for large TSVs (not CSV)', false
+  input :source_type, :string, 'Override physical TSV interpretation (e.g. list for wrongly declared single)', nil
+  input :unmarked_header, :boolean, 'Use first ordinary TSV line as column header', false
   extension :tsv
-  task tsv_read: :string do |file, keys, key_field, fields, type, sep, sep2, header_hash, cast, select, grep, merge, one2one, field, identifiers, namespace, new_key_field, rename_fields, persist|
-    TSVTasks.type!(type); TSVTasks.cast!(cast)
+  task tsv_read: :string do |file, keys, key_field, fields, type, sep, sep2, header_hash, cast, select, grep, merge, one2one, field, identifiers, namespace, new_key_field, rename_fields, persist, source_type, unmarked_header|
     file = normalize(file, :read)
     TSVTasks.file!(file)
-    opts = TSVTasks.open_options(type: type, key_field: key_field, fields: fields, sep: sep,
-      sep2: sep2, header_hash: header_hash, merge: merge, one2one: one2one, field: field,
-      namespace: namespace, cast: cast)
-    if persist && sep != ','
+    opts = TSVTasks.open_options(type: type, source_type: source_type, key_field: key_field, fields: fields, sep: sep,
+      sep2: sep2, header_hash: header_hash, merge: merge, one2one: one2one, field: field, cast: cast, unmarked_header: unmarked_header)
+    facts = TSVTasks.header_facts(file, opts)
+    if persist
+      raise ParameterException, 'Native TSV parser persistence is not supported for CSV' if sep == ','
       opts[:persist] = true
       opts[:persist_engine] = 'HDB'
       opts[:persist_path] = File.join(self.files_dir, 'source.hdb')
     end
-    table = if sep == ','
-      parsed = TSV.csv(file, headers: true, type: (type || :double).to_sym, col_sep: sep)
-      source_key = parsed.key_field.to_s
-      source_fields = [source_key, *Array(parsed.fields).map(&:to_s)]
-      selected_fields = TSVTasks.optional(fields) ? source_fields.drop(1) : Array(fields).map(&:to_s)
-      requested_key = TSVTasks.optional(key_field) ? source_key : key_field.to_s
-      raise ParameterException, 'merge=false is unsupported for CSV input by TSV.csv' if merge.to_s == 'false'
-      selected = if requested_key == source_key && selected_fields == source_fields.drop(1)
-        parsed
-      else
-        raise ParameterException, 'one2one CSV field/key reordering is unsupported' if one2one
-        parsed.reorder(requested_key, selected_fields, merge: TSVTasks.merge_option(merge), type: (type || :double).to_sym)
-      end
-      selected.namespace = namespace unless TSVTasks.optional(namespace)
-      selected.identifiers = identifiers unless TSVTasks.optional(identifiers)
-      unless TSVTasks.optional(cast)
-        casted = TSV.setup({}, selected.annotation_hash)
-        selected.each { |row_key, value| casted[row_key] = TSV.cast_value(value, cast.to_sym) }
-        selected = casted
-      end
-      selected = selected.select(select) unless TSVTasks.optional(select)
-      unless TSVTasks.optional(grep)
+    table = TSVTasks.open_table(file, opts, facts: facts)
+    table = table.select(select) unless TSVTasks.optional(select)
+    unless TSVTasks.optional(grep)
+      # Native select accepts a regexp against keys and values. Avoid raw
+      # line grep before TSV header parsing or before CSV unquoting.
+      begin
         pattern = Regexp.new(grep.to_s)
-        matched = TSV.setup({}, selected.annotation_hash)
-        selected.each do |row_key, value|
-          matched[row_key] = TSVTasks.copy(value) if [row_key, *Array(value).flatten].join("\t").match?(pattern)
-        end
-        selected = matched
+      rescue RegexpError => e
+        raise ParameterException, "Invalid grep pattern: #{e.message}"
       end
-      case (type || 'double').to_s
-      when 'single' then selected.to_single
-      when 'list' then selected.to_list
-      when 'flat' then selected.to_flat
-      else selected
-      end
-    else
-      TSV.open(file, opts)
-    end
-    table.identifiers = identifiers unless TSVTasks.optional(identifiers)
-    table.namespace = namespace unless TSVTasks.optional(namespace)
-    unless sep == ','
-      table = table.select(select) unless TSVTasks.optional(select)
-      table = table.grep(grep) unless TSVTasks.optional(grep)
+      table = table.select(pattern)
     end
     wanted = Array(keys).map(&:to_s)
-    unless wanted.empty?
-      filtered = TSV.setup({}, table.annotation_hash.reject { |n, _| n.to_sym == :filename })
-      wanted.uniq.select { |key| table.key?(key) }.sort.each { |key| filtered[key] = TSVTasks.copy(table[key]) }
-      table = filtered
-    end
+    selected = wanted.empty? ? nil : wanted.uniq.select { |key| table.key?(key) }.sort
     TSVTasks.rename_metadata!(table, key_name: new_key_field, field_names: rename_fields, namespace: namespace, identifiers: identifiers)
-    TSVTasks.canonical_render(table)
+    source_kind, result_kind = TSVTasks.effective_types(facts, opts)
+    check_values = sep == ',' || facts[:sep] != "\t" || facts[:sep2] != '|' || source_kind != result_kind
+    TSVTasks.canonical_render(table, keys: selected, check_values: check_values)
   end
   export :tsv_read
 
-  input :file, :file, 'TSV file path', nil, required: true
+  input :file, :file, 'Prepared Scout TSV file', nil, required: true
   input :keys, :array, 'Keys to fetch', [], required: true
-  input :key_field, :string, 'Source column to index by (input interpretation only)', nil
+  input :key_field, :string, 'Source column to index by', nil
   input :fields, :array, 'Select fields', nil
-  input :type, :string, 'TSV type', nil
+  input :type, :string, 'Result TSV type; omit to preserve the interpreted source type', nil
   input :cast, :string, 'to_i or to_f', nil
-  input :column, :string, 'Value field name, the exact current key field label, or the reserved alias "key"; prefix with @ to select a value field literally named "key"', nil
-  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
-  input :one2one, :boolean, 'Use Scout one2one behavior', false
-  input :field, :string, 'Scout convenience field option', nil
-  task tsv_query: :json do |file, keys, key_field, fields, type, cast, column, merge, one2one, field|
-    TSVTasks.type!(type); TSVTasks.cast!(cast)
+  input :column, :string, 'Value field name, actual key label, or alias key; prefix @ to select a value field literally named key', nil
+  input :merge, :select, 'Duplicate-key merge: true, false, concat; omit for native policy', nil, select_options: %w(true false concat)
+  input :one2one, :boolean, 'Use Scout one2one behavior; omit for native policy', nil
+  input :field, :string, 'Convenience single-field selection; do not combine with fields or column', nil
+  input :source_type, :string, 'Override physical TSV interpretation', nil
+  task tsv_query: :json do |file, keys, key_field, fields, type, cast, column, merge, one2one, field, source_type|
     file = normalize(file, :read)
     TSVTasks.file!(file)
+    requested_keys = TSVTasks.bounded_keys(keys)
     raise ParameterException, 'field and column cannot both be used' unless TSVTasks.optional(field) || TSVTasks.optional(column)
-    table = TSV.open(file, TSVTasks.open_options(type: type, key_field: key_field, fields: fields,
-      sep: "\t", sep2: '|', header_hash: '#', merge: merge, one2one: one2one, field: field))
+    opts = TSVTasks.open_options(type: type, source_type: source_type, key_field: key_field, fields: fields, merge: merge,
+      one2one: one2one, field: field, cast: cast)
+    table = TSVTasks.open_table(file, opts)
     selected = TSVTasks.optional(column) ? nil : column.to_s
-    column_name = selected
     index = TSVTasks.resolve_optional_field(table, selected)
     raise ParameterException, 'Named-column queries are unsupported for flat TSVs' if index.is_a?(Integer) && table.type.to_sym == :flat
-    queries = TSVTasks.bounded_keys(keys).map do |key|
+    queries = requested_keys.map do |key|
       found = table.key?(key)
       value = if !found then nil
               elsif index == :key then key
               elsif index.nil? then table[key]
               else table.type.to_sym == :single ? table[key] : (table.type.to_sym == :list ? [table[key][index]] : (table.type.to_sym == :double ? table[key][index] : nil))
               end
-      value = index == :key ? value : TSV.cast_value(value, cast.to_sym) if cast && found
       {key: key, found: found, value: value}
     end
-    {key_field: table.key_field, fields: table.fields || [], type: table.type, column: column_name,
+    {key_field: table.key_field, fields: table.fields || [], type: table.type, column: selected,
      queries: queries, missing_keys: queries.reject { |q| q[:found] }.map { |q| q[:key] }}
   end
   export :tsv_query
@@ -494,7 +593,7 @@ module Workspace
   input :field, :string, 'Field for scalar edit; omit for row replacement', nil
   input :value, :text, 'Replacement value', nil
   input :row, :text, 'Full row JSON replacement', nil
-  input :type, :string, 'Source table type: single, list, flat or double', nil
+  input :type, :string, 'Expected existing TSV type (assertion only; does not reinterpret)', nil
   extension :tsv
   task tsv_edit: :string do |file, key, field, value, row, type|
     WorkspaceMutation.synchronize do
@@ -505,7 +604,13 @@ module Workspace
       row = nil if row == ''
       raise ParameterException, 'specify either row or field/value, not both' if row && field
       raise ParameterException, 'provide a row or both field and value' if !row && (!field || value.nil?)
-      table = TSV.open(file, {sep: "\t", sep2: '|', header_hash: '#', persist: false}.tap { |opts| opts[:type] = type.to_sym unless TSVTasks.optional(type) })
+      TSVTasks.reject_csv_mutation!(file)
+      facts = TSVTasks.header_facts(file, {})
+      records = TSVTasks.assert_editable!(file, facts, type)
+      table = TSVTasks.open_table(file, {persist: false}, facts: facts)
+      if records != table.keys.length
+        raise ParameterException, 'tsv_edit refuses duplicate or collapsed source records; normalize with tsv_read first'
+      end
       kind = table.type.to_sym
       raise ParameterException, "Unknown TSV key: #{key}" unless table.key?(key.to_s)
       names = Array(table.fields).map(&:to_s)
@@ -519,12 +624,10 @@ module Workspace
         case kind
         when :single
           raise ParameterException, 'single TSV requires exactly one value field' unless names.length == 1 && idx.zero?
-          raise ParameterException, "replacement value cannot contain the inner separator '|'" if value.to_s.include?('|')
           table[key.to_s] = value.to_s
         when :list
           current = table[key.to_s]
           raise ParameterException, 'malformed list row' unless current.is_a?(Array) && current.length == names.length
-          raise ParameterException, "replacement value cannot contain the inner separator '|'" if value.to_s.include?('|')
           updated = current.dup; updated[idx] = value.to_s; table[key.to_s] = updated
         when :double
           current = table[key.to_s]
@@ -532,15 +635,26 @@ module Workspace
           updated = TSVTasks.copy(current); updated[idx] = value.to_s.empty? ? [] : value.to_s.split('|', -1); table[key.to_s] = updated
         end
       end
-      TSVTasks.reject_csv_mutation!(file, "\t")
-      text = TSVTasks.render(table)
+      text = TSVTasks.canonical_render(table, check_values: false)
       # Mutations are authorized BEFORE the source is opened for rewrite.
       normalize(file, :write)
       TSVTasks.replace_source!(file, text)
       text
     end
   end
-  export :tsv_edit
+
+  # tsv_edit mutates its source on every call, so it must run live on
+  # every call. A plain `export` dispatches through the job store with
+  # content-keyed file inputs: an identical re-request arriving after the
+  # source was externally restored to the previous bytes REPLAYS the done
+  # job — skipping the write while the receipt still reports the stored
+  # success. `export_exec` runs the job in-process on each call, without
+  # persisting a Step (the same live contract `write`, `patch` and
+  # `precise_edit` have): no persisted job record or `refresh` for new
+  # calls, and `return_path` yields a temporary file rather than a job
+  # path. Every other Workspace mutation is already export_exec; tsv_edit
+  # was the single inconsistent one.
+  export_exec :tsv_edit
 
   input :left, :file, 'Left TSV', nil, required: true
   input :right, :file, 'Right TSV', nil, required: true
@@ -550,19 +664,24 @@ module Workspace
     left = normalize(left, :read); right = normalize(right, :read)
     TSVTasks.file!(left); TSVTasks.file!(right)
     raise ParameterException, 'strategy must be replace or zip' unless %w[replace zip].include?(strategy.to_s)
-    opts = {sep: "\t", sep2: '|', header_hash: '#', persist: false}
-    l = TSV.open(left, opts.dup); r = TSV.open(right, opts.dup)
+    l = TSVTasks.open_table(left); r = TSVTasks.open_table(right)
     %i[key_field fields type].each { |attr| raise ParameterException, "TSV #{attr} conflict" unless l.public_send(attr) == r.public_send(attr) }
     metadata = %i[namespace identifiers serializer entity_options]
     conflicts = metadata.select { |name| l.public_send(name) != r.public_send(name) }
     raise ParameterException, "TSV annotation metadata conflict: #{conflicts.join(', ')}" unless conflicts.empty?
     raise ParameterException, 'zip is supported only for double TSVs' if strategy.to_s == 'zip' && l.type.to_sym != :double
-    result = if strategy.to_s == 'replace'
-      TSVTasks.right_replacement(l, r)
-    else
-      TSVTasks.clone_table(l).tap { |merged| r.each { |key, value| merged.zip_new(key, TSVTasks.copy(value)) } }
+    l.with_unnamed do
+      r.with_unnamed do
+        r.each do |key, value|
+          if strategy.to_s == 'replace'
+            l[key] = value
+          else
+            l.zip_new(key, value)
+          end
+        end
+      end
     end
-    TSVTasks.canonical_render(result)
+    TSVTasks.canonical_render(l)
   end
   export :tsv_merge
 
@@ -576,8 +695,7 @@ module Workspace
   task tsv_attach: :string do |source, other, match_key, other_key, fields, one2one|
     source = normalize(source, :read); other = normalize(other, :read)
     TSVTasks.file!(source); TSVTasks.file!(other)
-    opts = {sep: "\t", sep2: '|', header_hash: '#', persist: false}
-    src = TSV.open(source, opts.dup); rhs = TSV.open(other, opts.dup)
+    src = TSVTasks.open_table(source); rhs = TSVTasks.open_table(other)
     raise ParameterException, 'flat TSVs cannot be attached' if [src, rhs].any? { |table| table.type.to_sym == :flat }
     sp = src.identify_field(match_key.to_s); rp = rhs.identify_field(other_key.to_s)
     raise ParameterException, "Unknown source match field: #{match_key}" if sp.nil?
@@ -592,10 +710,9 @@ module Workspace
     raise ParameterException, "Attached fields conflict with source fields: #{collisions.join(', ')}" unless collisions.empty?
     matches = rp == :key ? rhs.keys : rhs.values.flat_map { |record| value = record[rp]; value.is_a?(Array) ? value : [value] }
     raise ParameterException, 'Repeated right-side match values are unsupported' unless matches.compact.uniq.length == matches.compact.length
-    result = TSVTasks.clone_table(src)
     reordered = rhs.reorder(other_key.to_s, chosen, one2one: one2one, type: :double)
     reordered.key_field = source_name
-    TSV.attach(result, reordered, match_key: source_name, other_key: :key, fields: chosen,
+    result = TSV.attach(src, reordered, match_key: source_name, other_key: :key, fields: chosen,
       one2one: one2one, complete: false, insitu: false)
     TSVTasks.canonical_render(result)
   end
@@ -605,80 +722,24 @@ module Workspace
   input :field, :string, 'Key or value field', nil, required: true
   input :target_format, :string, 'Target identifier format', nil, required: true
   input :identifiers, :file, 'Identifier mapping TSV (this path IS opened)', nil, required: true
-  input :type, :string, 'Source table type: single, list, flat or double', nil
+  input :type, :string, 'Result TSV type; omit to preserve the interpreted source type', nil
   input :key_field, :string, 'Key-field override', nil
   input :fields, :array, 'Value-field selection', nil
   input :one2one, :boolean, 'Use Scout one-to-one pairing when interpreting matched values', false
+  input :source_type, :string, 'Override physical TSV interpretation', nil
   extension :tsv
-  task tsv_translate: :string do |file, field, target_format, identifiers, type, key_field, fields, one2one|
+  task tsv_translate: :string do |file, field, target_format, identifiers, type, key_field, fields, one2one, source_type|
     TSVTasks.type!(type)
     file = normalize(file, :read)
     identifiers = normalize(identifiers, :read)
     TSVTasks.file!(file); TSVTasks.file!(identifiers)
-    opts = {sep: "\t", sep2: '|', header_hash: '#', persist: false}
-    opts[:type] = type.to_sym unless TSVTasks.optional(type)
-    opts[:key_field] = key_field unless TSVTasks.optional(key_field)
-    opts[:fields] = fields unless TSVTasks.optional(fields)
-    table = TSV.open(file, opts)
+    opts = TSVTasks.open_options(type: type, source_type: source_type, key_field: key_field, fields: fields)
+    table = TSVTasks.open_table(file, opts)
     translated = TSV.translate(table, field.to_s, target_format.to_s,
       identifiers: identifiers, one2one: one2one, persist_index: false)
     TSVTasks.canonical_render(translated)
   end
   export :tsv_translate
-
-  input :file, :file, 'TSV file', nil, required: true
-  input :new_key_field, :string, 'New key field label persisted into the source (empty = keep)', nil
-  input :rename_fields, :array, 'New value field labels persisted into the source, in order (empty = keep)', nil
-  input :cast, :string, 'Persist parser cast metadata: to_i or to_f', nil
-  input :identifiers, :file, 'Persist identifier mapping path metadata (recorded only; not opened)', nil
-  input :namespace, :string, 'Persist TSV namespace metadata', nil
-  input :new_type, :string, 'Persist a converted TSV type: single, list, flat, or double', nil
-  input :key_field, :string, 'Source column to index by (input interpretation only)', nil
-  input :fields, :array, 'Select value fields to project onto the persisted table', nil
-  input :type, :string, 'Source table type: single, list, flat or double', nil
-  input :sep, :string, 'Column separator', "\t"
-  input :sep2, :string, 'Multi-value separator', '|'
-  input :header_hash, :string, 'Header marker', '#'
-  input :merge, :select, 'Duplicate-key merge: true, false, concat', 'true', select_options: %w(true false concat)
-  input :one2one, :boolean, 'Use Scout one2one behavior', false
-  extension :tsv
-  task tsv_set_metadata: :json do |file, new_key_field, rename_fields, cast, identifiers, namespace, new_type, key_field, fields, type, sep, sep2, header_hash, merge, one2one|
-    WorkspaceMutation.synchronize do
-      TSVTasks.type!(type); TSVTasks.type!(new_type); TSVTasks.cast!(cast)
-      file = normalize(file, :read)
-      TSVTasks.file!(file)
-      normalize(file, :write)
-      raise ParameterException, 'tsv_set_metadata needs at least one metadata option (new_key_field, rename_fields, cast, identifiers, namespace or new_type)' if [new_key_field, rename_fields, cast, identifiers, namespace, new_type].all? { |v| TSVTasks.optional(v) }
-      raise ParameterException, 'metadata mutation of a CSV source is unsupported; normalize it first with tsv_read' if TSVTasks.csv_source?(file, sep)
-      open_options = TSVTasks.open_options(type: type, key_field: key_field, fields: fields, sep: sep, sep2: sep2, header_hash: header_hash, merge: merge, one2one: one2one)
-      table = TSV.open(file, open_options)
-      table = TSVTasks.rename_metadata!(table, key_name: new_key_field, field_names: rename_fields,
-        namespace: namespace, identifiers: identifiers, cast: cast, type: new_type)
-      # The projection implied by key_field/fields is baked into the persisted
-      # table by design: this is the explicit mutation operation that inherited
-      # tsv_info's old behavior.
-      normalize(file, :write)
-      rendered = TSVTasks.render(table, sep: sep, sep2: sep2, header_hash: header_hash)
-      # Header-only updates preserve the physical records (including duplicates,
-      # order, empty cells and original record terminators). Explicit parser
-      # reinterpretation, projection or conversion still renders a new table.
-      header_only = [new_type, key_field, fields, type].all? { |v| TSVTasks.optional(v) } &&
-        sep == "\t" && sep2 == '|' && header_hash == '#' && !one2one &&
-        (TSVTasks.merge_absent?(merge) || merge.to_s == 'true') && !Open.compressed?(file)
-      if header_only
-        File.open(file, 'rb') do |io|
-          TSVTasks.prepared_header(io)
-          new_header = TSVTasks.prepared_header(StringIO.new(rendered.b))
-          rendered = new_header + io.read.to_s.b
-        end
-      end
-      TSVTasks.replace_source!(file, rendered)
-      {path: file, physical_records_preserved: header_only, key_field: table.key_field, fields: table.fields || [], type: table.type,
-       cast: table.cast, namespace: table.namespace, identifiers: table.identifiers,
-       source_rows: table.keys.length, unique_keys: table.keys.length}
-    end
-  end
-  export :tsv_set_metadata
 
   input :file, :file, 'Prepared Scout TSV file', nil, required: true
   input :column, :string, 'Value field name, the exact current key field label, or the reserved alias "key" (default); prefix with @ to select a value field literally named "key"', 'key'
@@ -695,7 +756,7 @@ module Workspace
     raise ParameterException, 'page_size must be a positive integer' unless TSVTasks.optional(page_size) || page_size.to_i.positive?
     TSVTasks.cast!(cast)
 
-    table = TSV.open(file, sep: "\t", sep2: '|', header_hash: '#', persist: false)
+    table = TSVTasks.open_table(file)
     selected = column.to_s
     resolved = if selected.empty?
                  :key
@@ -726,12 +787,10 @@ module Workspace
        page: page.to_i, page_size: per_page, total_keys: table.keys.length,
        truncated: page_keys.length < table.keys.length, keys: page_keys}
     else
-      result = TSV.setup({}, table.annotation_hash.reject { |name, _| name.to_sym == :filename })
-      page_keys.each { |key| result[key] = TSVTasks.copy(table[key]) }
       {column: selected.empty? ? 'key' : selected, direction: direction.to_s,
        page: page.to_i, page_size: per_page, total_keys: table.keys.length,
        truncated: page_keys.length < table.keys.length,
-       tsv: TSVTasks.canonical_render(result)}
+       tsv: TSVTasks.canonical_render(table, keys: page_keys)}
     end
   end
   export :tsv_sort

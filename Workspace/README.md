@@ -154,31 +154,31 @@ Takes no inputs and uses the workflow process's local time zone.
 ## tsv_info
 Report the interpreted TSV schema, materialized key counts and candidate entity fields as JSON.
 
-Use delimiter and field options for inspection, `schema_only: true` for prepared header-only inspection, and `registered_formats: true` for the full registry. Both count fields describe the materialized table and cannot measure duplicate input lines. Reporting is side-effect free: persisting a metadata change is the job of `tsv_set_metadata`.
+Use `schema_only: true` for cheap native TSV schema inspection (header and first record, no data materialization). Full inspection reports physical input record count, materialized key count and a bounded row-width profile. Gzip and other native-supported compressed inputs are inspected through `Open.open`; CSV records are counted with the CSV parser. `declared_type`, `source_type`, `physical_value_fields` and `fields` distinguish the declaration, effective interpretation and result. `schema_ambiguity` flags an unintended scalar projection. Inspection never writes the source. Use `registered_formats: true` only for the full entity-format registry.
 ```json
 {"file": "results/counts.tsv"}
 ```
 
 
-## tsv_set_metadata
-Persist a metadata change into a TSV source and return the updated table as JSON info.
-
-Supply at least one of `new_key_field`, `rename_fields`, `cast`, `new_type`, `namespace` or `identifiers`. The file is rewritten atomically after a write authorization. A CSV source is refused; normalize it with `tsv_read` first.
-
 ## tsv_read
 Parse a TSV or CSV source and return normalized Scout TSV text.
 
-Choose source separators and header options as needed. Select keys or fields and optionally rename them in the result. To pass the normalized table to a path input, ask the tool wrapper for `return_path: true`.
+Use the native TSV value types: `single` (one scalar per key), `list` (one scalar per field), `flat` (a collection without stable field boundaries), `double` (a collection per field). Omit type options to follow source metadata/native defaults. **`source_type` overrides physical interpretation; `type` converts the result.** For a wrongly declared `single` source with several physical columns, use `source_type: "list"`. `type: "list"` alone performs native conversion and cannot recover discarded fields. Select exactly one field when materializing `single` over multiple fields. Supply `unmarked_header: true` for ordinary unmarked TSV headers, `sep: ","` for CSV. Native `#:` options are separated by `#`, not spaces (`#: :type=:list#:cast=:to_f`); invalid types raise. Space within a metadata value is allowed. Output annotations change the product only. Canonical TSV cannot represent a literal pipe inside a multivalued element, or tabs/newlines inside cells; incompatible transformations are refused rather than silently serialized differently.
+
+Read-and-save: obtain the persisted normalized TSV with `return_path: true`, then `copy` to a project path. The original source remains unchanged. See [the TSV contract](doc/user/TSV.md) for examples and the migration from the old type override.
+```json
+{"file":"counts.tsv","source_type":"list","namespace":"Hsa/feb2014","return_path":true}
+```
 
 ## tsv_query
 Fetch exact keys and return JSON records in request order.
 
-Each entry in `queries` contains `key`, `found` and `value`. Misses also appear in `missing_keys`. Use `column` for one value field, the exact key-field label, or the reserved alias `key`; prefix `@` for a value field literally named `key`. Supply at most one of `field` and `column`. Requests are capped at 5000 keys.
+Each entry in `queries` contains `key`, `found` and `value`. Misses also appear in `missing_keys`. Use `column` for one value field, the exact key-field label, or the reserved alias `key`; prefix `@` for a value field literally named `key`. Use the same `source_type`, `type`, field and cast semantics as `tsv_read`. Supply at most one of `field` and `column`. Requests are capped at 5000 keys; use `tsv_read` to normalize CSV or noncanonical sources first.
 
 ## tsv_edit
 Update one existing TSV row in place and return the resulting table as TSV text.
 
-Supply `field` and `value` for a cell or `row` for a JSON replacement matching the table type. The source must be a writable regular file with a writable parent. A symlink as the source is rejected. Row replacements containing tabs, newlines or inner separators are rejected before the file is touched.
+Supply `field` and `value` for a cell, or `row` as a JSON replacement in the existing type. This is a live logical edit of a canonical uncompressed TSV, not an interpretation or metadata repair. `type` is an optional assertion of the existing type. Ambiguous scalar schemas, duplicate/collapsed records, blank or ragged rectangular records, symlinks, hardlinks and nonwritable targets are refused before replacement. Literal pipes are allowed in scalar `single`/`list` cells; multivalued JSON elements cannot contain pipes. Formatting may change through native serialization. Normalize first with `tsv_read` if needed. `export_exec` re-applies the mutation on each call; `return_path` yields a temporary result file, not a persisted job.
 
 ## tsv_merge
 Merge two compatible tables and return the combined TSV text.

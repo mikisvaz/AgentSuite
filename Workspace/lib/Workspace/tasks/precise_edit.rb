@@ -4,7 +4,7 @@ require 'json'
 
 module Workspace
   input :path, :file, 'Existing file to edit', nil, required: true
-  input :operation, :select, 'Single edit: replace, delete, insert_before or insert_after (insert is legacy insert_after); exact bytes, no automatic newline', :replace, select_options: %w(replace insert_before insert_after delete insert)
+  input :operation, :select, 'Single edit: replace, delete, insert_before or insert_after (insert is legacy insert_after); exact bytes, no automatic newline; omitted (nil) means replace. Do not combine with edits', nil, select_options: %w(replace insert_before insert_after delete insert)
   input :selector, :text, 'Exact nonempty literal text (single edit)'
   input :replacement, :text, 'Replacement or inserted bytes; omit for delete'
   input :expect_matches, :integer, 'Required exact number of selector matches (default 1)', 1
@@ -20,9 +20,16 @@ module Workspace
       original = File.binread(file)
       begin
         if edits && !edits.to_s.empty?
-          raise ArgumentError, 'Use edits or single-edit inputs, not both' if (operation && !operation.to_s.empty?) || (selector && !selector.to_s.empty?)
+          # operation, selector and replacement all default to nil, so any
+          # non-empty value here is genuinely caller-supplied single-edit
+          # intent, not a materialized default. expect_matches keeps its
+          # shared default of 1 and cannot signal intent.
+          conflicting = {operation: operation, selector: selector, replacement: replacement}.select { |_name, value| value && !value.to_s.empty? }
+          raise ArgumentError, "Use edits or single-edit inputs, not both (got edits together with: #{conflicting.keys.join(', ')})" unless conflicting.empty?
           updated, result = ScoutTextEdit.apply_batch(original, edits: JSON.parse(edits), expected_hash: expected_hash)
         else
+          # Omitted operation means the historical default, replace.
+          operation = 'replace' if operation.nil? || operation.to_s.empty?
           updated, result = ScoutTextEdit.apply(original, operation: operation, selector: selector,
             replacement: replacement.to_s, expect_matches: expect_matches || 1, expected_hash: expected_hash)
         end

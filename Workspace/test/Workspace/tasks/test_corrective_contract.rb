@@ -1,7 +1,17 @@
 require File.expand_path(__FILE__).sub(%r(/test/.*), '/test/test_helper.rb')
-require File.expand_path('../../../workflow', __dir__)
+require 'scout'
 require 'tmpdir'
 require 'json'
+
+# Same job-store isolation as test/Workspace/tasks/test_tsv.rb (see the
+# comment there): a fresh per-process jobs root, set BEFORE the workflow
+# loads, keeps repeated runs of these release-gate calls from replaying
+# persisted done-jobs instead of dispatching fresh.
+JOBS_ROOT = Dir.mktmpdir('workspace-contract-jobs')
+at_exit { FileUtils.remove_entry(JOBS_ROOT) }
+Workflow.directory = Path.setup(JOBS_ROOT)
+
+require File.expand_path('../../../workflow', __dir__)
 
 # Release-gate tests: exercise the real exported dispatcher, not a mock.
 # Run with Scout and Scout-AI installed, one suite per Ruby process.
@@ -23,8 +33,30 @@ class TestCorrectiveContract < Test::Unit::TestCase
   def call(name, inputs = {})
     result = LLM.call_workflow(Workspace, name, inputs.transform_keys(&:to_s))
     result = result.load if result.respond_to?(:load) && !result.is_a?(Hash) && !result.is_a?(String)
+    # Some exec-exported tasks (patch) declare a :text result whose body
+    # serializes a JSON receipt; the exported surface hands that JSON text
+    # to consumers. Decode it here exactly as a consumer would, leaving
+    # genuine text results (read) untouched.
+    if result.is_a?(String) && result.strip.start_with?('{')
+      begin
+        result = JSON.parse(result, symbolize_names: true)
+      rescue JSON::ParserError
+      end
+    end
     result
   end
+
+  # PRE-EXISTING RED (documented since the v3 preflight, never green; see
+  # var/cortex/artifacts for the Part C evidence note). Root cause, verified
+  # by probe on 2026-12-09: (1) every `:file`-typed task input is relocated
+  # by Scout's input machinery at job-build time (Task#assign_inputs calls
+  # Path#find for :file inputs), so the relative spelling 'script.rb' becomes
+  # /home/<user>/.scout/script.rb before Workspace's normalize can apply
+  # Workspace.root, and authorization then refuses outside_grants; and (2)
+  # even with a :path-typed input, normalize's `find(:current)` absolutizes
+  # the spelling against Dir.pwd instead of Workspace.root. Fixing this is a
+  # cross-cutting change to the :file input declarations of the whole task
+  # family plus normalize, outside Part C's ordered/batch-editing scope.
 
   def test_relative_write_read_and_script_share_root_and_fresh_dispatch
     with_workspace do |dir|

@@ -1,9 +1,21 @@
 require File.expand_path(__FILE__).sub(%r(/test/.*), '/test/test_helper.rb')
-require File.expand_path('../../../workflow', __dir__)
+require 'scout'
 require 'tmpdir'
 require 'fileutils'
 require 'json'
 require 'timeout'
+
+# Same job-store isolation as test/Workspace/tasks/test_tsv.rb (see the
+# comment there). Scout persists :file inputs content-keyed inside the job
+# directory, so a copy done in an earlier run replays instead of executing
+# after this run deletes the fixed-path target (ENOENT below). A fresh
+# per-process jobs root, set BEFORE the workflow loads, makes every job in
+# this suite execute in its own process.
+JOBS_ROOT = Dir.mktmpdir('workspace-fs-jobs')
+at_exit { FileUtils.remove_entry(JOBS_ROOT) }
+Workflow.directory = Path.setup(JOBS_ROOT)
+
+require File.expand_path('../../../workflow', __dir__)
 
 # Integration tests for the Wave 2B filesystem contracts (plan steps 5,
 # 6 and the filesystem items of step 8):

@@ -71,7 +71,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
 
   def test_task_surface_is_consolidated_and_harness_owns_return_path
     names = Workspace.tasks.keys.grep(/\Atsv_/).map(&:to_sym).sort
-    assert_equal %i[tsv_attach tsv_edit tsv_info tsv_merge tsv_query tsv_read tsv_set_metadata tsv_sort tsv_translate], names
+    assert_equal %i[tsv_attach tsv_edit tsv_info tsv_merge tsv_query tsv_read tsv_sort tsv_translate], names
     names.each do |name|
       inputs = inputs_for(name)
       assert_not_include inputs, :return_path, "#{name} must not declare the harness option as a task input"
@@ -172,7 +172,6 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       assert_equal 1, info[:unique_keys], 'reads resolve a symlink inside the granted root'
 
       assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '7').run }
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, link, namespace: 'x').run }
       assert_equal before, File.binread(target), 'no mutation path accepts a symlink'
     end
   end
@@ -233,7 +232,6 @@ class TestWorkspaceTSV < Test::Unit::TestCase
         # used to be dropped before the mutations, so both jobs failed at
         # normalize(file, :read) — a read denial).
         assert_includes (Thread.current['allowed_read_paths'] || []), file
-        assert_raise(SandboxAccessViolation) { read_job(:tsv_set_metadata, file, namespace: 'grant-probe').run }
         assert_raise(SandboxAccessViolation) { read_job(:tsv_edit, file, key: 'GRANT1', field: 'Score', value: '7').run }
         assert_equal before, File.binread(file), 'the mutation was refused before opening for rewrite'
       end
@@ -241,103 +239,185 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   end
 
   # ------------------------------------------------------------------
-  # tsv_set_metadata: the explicit mutation operation
+  # tsv_read read-and-save contract. This section replaces the removed
+  # tsv_set_metadata mutation interface: tsv_read never rewrites the
+  # source. The caller saves the returned product (return_path) and
+  # copies it where it is needed. All checks below go through the real
+  # exported interface, LLM.call_workflow, not internal task calls.
   # ------------------------------------------------------------------
 
-  def test_set_metadata_persists_renamed_fields_namespace_and_identifier_path
-    with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _dir|
-      identifiers = File.join(File.dirname(file), 'ids.tsv')
-      result = read_job(:tsv_set_metadata, file, new_key_field: 'Sample', rename_fields: %w[Symbol Rank],
-                         namespace: 'test', identifiers: identifiers).run
-      assert_equal 'Sample', result[:key_field]
-      assert_equal %w[Symbol Rank], result[:fields]
-      assert_equal 'test', result[:namespace]
-      assert_equal identifiers, result[:identifiers]
-      reopened = TSV.open(file, persist: false)
-      assert_equal 'test', reopened.namespace
-      assert_equal identifiers, reopened.identifiers
-      assert_equal 'Sample', reopened.key_field
-      assert_equal %w[Symbol Rank], reopened.fields
-      assert_equal 'list', reopened.type.to_s
-      assert_equal ['TP53', '7'], reopened['A']
-    end
+  ROOT = File.expand_path('../../..', __dir__)
+
+  def dispatcher_result(name, **inputs)
+    # The agent-facing harness contract: a failed task surfaces as the
+    # returned exception object (call_workflow rescues ScoutException
+    # and returns $!), a successful run with return_path yields the
+    # persisted job result path.
+    LLM.call_workflow(Workspace, name, inputs.merge(return_path: true))
   end
 
-  def test_set_metadata_persists_cast_type_and_combined_updates
-    with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, dir|
-      identifiers = File.join(dir, 'mapping.tsv')
-      result = read_job(:tsv_set_metadata, file, new_key_field: 'Sample', rename_fields: %w[Symbol Rank],
-                         cast: 'to_i', new_type: 'double', namespace: 'study',
-                         identifiers: identifiers).run
-      assert_equal 'Sample', result[:key_field]
-      assert_equal %w[Symbol Rank], result[:fields]
-      assert_equal :double, result[:type]
-      assert_equal 'to_i', result[:cast].to_s
-      assert_equal 'study', result[:namespace]
-      assert_equal identifiers, result[:identifiers]
-
-      reopened = TSV.open(file, persist: false)
-      assert_equal 'Sample', reopened.key_field
-      assert_equal %w[Symbol Rank], reopened.fields
-      assert_equal :double, reopened.type
-      assert_equal :to_i, reopened.cast
-      assert_equal 'study', reopened.namespace
-      assert_equal identifiers, reopened.identifiers
-      assert_equal [[0], [7]], reopened['A']
-    end
+  def info_result(file, **inputs)
+    # tsv_info is a :json task: return_path yields the persisted result
+    # path; parse it like any exported consumer would.
+    require 'json'
+    path = dispatcher_result(:tsv_info, **{file: file}.merge(inputs))
+    JSON.parse(File.read(path.to_s), symbolize_names: true)
   end
 
-  def test_set_metadata_bakes_projection_into_the_persisted_table
-    with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _dir|
-      read_job(:tsv_set_metadata, file, namespace: 'study', fields: ['Score']).run
-      reopened = TSV.open(file, persist: false)
-      assert_equal %w[Score], reopened.fields
-      assert_equal 'study', reopened.namespace
-    end
+  def test_read_and_save_crlf_list_fixture_preserves_every_logical_cell
+    # Criterion 1: CRLF list input, 6 value fields, empty cells and a
+    # literal multi-value separator inside values. Read-and-save yields a
+    # correct logical TSV with the requested namespace; the source stays
+    # byte-identical; reopening the saved product with the ordinary Scout
+    # parser and NO overrides recovers the metadata and every cell; the
+    # actual return_path and the authorized copy are exercised.
+    source = File.join(ROOT, 'fit-fixtures', 'navigation.tsv')
+    source_bytes = File.binread(source)
+
+    path = dispatcher_result(:tsv_read, file: source, type: 'list',
+                             namespace: 'fit/navigation-check-ledger').to_s
+    assert(File.file?(path), 'return_path yields the persisted job result path')
+
+    # The authorized copy: the exported copy task, not a bare File.write.
+    FileUtils.mkdir_p(File.join(ROOT, 'tmp'))
+    copied = File.join(Dir.mktmpdir('workspace-tsv-copy', File.join(ROOT, 'tmp')), 'navigation.tsv')
+    LLM.call_workflow(Workspace, :copy, {source: path, target: copied})
+    assert_equal File.binread(path), File.binread(copied),
+                 'metadata and content survive the authorized copy'
+
+    table = TSV.open(copied, persist: false)
+    assert_equal :list, table.type
+    assert_equal 'Waypoint', table.key_field
+    assert_equal %w[Speed Heading Status Checkpoint Note Crew], table.fields
+    assert_equal 'fit/navigation-check-ledger', table.namespace
+    assert_equal ['12.5', 'N', 'active', 'CP-1', 'first leg|calm seas', 'Alice'], table['WP01']
+    assert_equal ['', 'NE', 'pending', '', '', 'Bob|Carol'], table['WP02']
+    assert_equal ['9.5', 'S', 'delayed', 'CP-3', 'weather hold|awaiting window', ''], table['WP03']
+    assert_equal ['', '', '', '', '', ''], table['WP04']
+
+    assert_equal source_bytes, File.binread(source), 'the source is never rewritten by a read'
+    assert source_bytes.include?("\r\n"), 'fixture keeps its CRLF line endings'
+  ensure
+    FileUtils.remove_entry(File.dirname(copied)) if copied && File.directory?(File.dirname(copied))
   end
 
-  def test_set_metadata_validates_cast_and_type_before_replacing_source
+  def test_read_and_save_example_invocation_with_relative_fixture_path
+    # The documented example invocation, verbatim, including the relative
+    # path: it resolves against the workflow root.
+    assert_equal ROOT, Workspace.root_path.to_s,
+                 'relative fixture paths resolve against the checkout root; run the suite from there'
+    path = LLM.call_workflow(Workspace, :tsv_read,
+      {'file' => 'fit-fixtures/navigation.tsv', 'type' => 'list',
+       'namespace' => 'fit/navigation-check-ledger', 'return_path' => true}).to_s
+    assert(File.file?(path))
+    table = TSV.open(path, persist: false)
+    assert_equal :list, table.type
+    assert_equal 'fit/navigation-check-ledger', table.namespace
+    assert_equal %w[Speed Heading Status Checkpoint Note Crew], table.fields
+  end
+
+  def test_wrongly_declared_single_read_as_list_is_lossless
+    # Criterion 2: a wrongly-declared-:single source with multiple physical
+    # fields, explicitly read as list, keeps every value and field; the
+    # output declares list; the input is unchanged.
+    source = File.join(ROOT, 'fit-fixtures', 'declared-single-multi.tsv')
+    before = File.binread(source)
+    path = dispatcher_result(:tsv_read, file: source, source_type: 'list').to_s
+    table = TSV.open(path, persist: false)
+    assert_equal :list, table.type
+    assert_equal %w[Gene Score Cohort], table.fields
+    assert_equal ['TP53', '7.2', 'A'], table['S1']
+    assert_equal ['MYC', '-1.8', 'B'], table['S2']
+    assert_equal before, File.binread(source), 'the input is unchanged'
+  end
+
+  def test_explicit_single_field_projection_is_valid_and_multi_field_single_is_rejected
+    # Criterion 3: an explicit single-field single projection is valid and
+    # consistently serialized; an unintended multi-field-to-single
+    # materialization is rejected with a diagnostic instead of silently
+    # dropping fields or emitting an inconsistent header.
+    source = File.join(ROOT, 'fit-fixtures', 'declared-single-multi.tsv')
+    before = File.binread(source)
+
+    path = dispatcher_result(:tsv_read, file: source, type: 'single', fields: ['Score']).to_s
+    table = TSV.open(path, persist: false)
+    assert_equal :single, table.type
+    assert_equal %w[Score], table.fields
+    assert_equal '7.2', table['S1']
+    assert_equal '-1.8', table['S2']
+    rendered = File.binread(path)
+    rendered.lines.each do |line|
+      next if line.start_with?('#')
+      assert_equal 2, line.chomp.split("\t", -1).length,
+                   'every serialized row carries exactly the declared key and one value field'
+    end
+
+    # Unintended multi-field single: explicit type and inherited annotation.
+    explicit = dispatcher_result(:tsv_read, file: source, type: 'single')
+    assert_kind_of ParameterException, explicit
+    assert_match(/type single keeps one scalar per key/, explicit.message)
+    assert_match(/fields: \[\.\.\.\]/, explicit.message)
+
+    inherited = dispatcher_result(:tsv_read, file: source)
+    assert_kind_of ParameterException, inherited
+    assert_match(/type single keeps one scalar per key/, inherited.message)
+
+    # The convenience field option implies an explicit single-field
+    # selection and stays valid.
+    path = dispatcher_result(:tsv_read, file: source, field: 'Score').to_s
+    assert_equal '7.2', TSV.open(path, persist: false)['S1']
+
+    assert_equal before, File.binread(source), 'rejected reads never rewrite the source'
+  end
+
+  def test_lossy_single_guard_leaves_key_reindexing_and_single_field_sources_alone
+    # The guard targets only multi-field-to-single materialization: a true
+    # single source (one value field) and key reindexing stay valid.
     with_tsv("#: :type=:single\n#ID\tScore\nA\t12\n") do |file, _dir|
-      before = File.binread(file)
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, file, cast: 'to_s').run }
-      assert_equal before, File.binread(file)
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, file, new_type: 'triple').run }
-      assert_equal before, File.binread(file)
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, file).run }
-      assert_equal before, File.binread(file)
+      table = TSV.open(dispatcher_result(:tsv_read, file: file).to_s, persist: false)
+      assert_equal :single, table.type
+      assert_equal '12', table['A']
+    end
+
+    with_tsv("#: :type=:double\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _dir|
+      path = dispatcher_result(:tsv_read, file: file, key_field: 'Gene').to_s
+      table = TSV.open(path, persist: false)
+      assert_equal 'Gene', table.key_field
+      assert_includes table.keys, 'TP53'
     end
   end
 
-  def test_set_metadata_rejects_duplicate_labels_across_key_and_value_columns
-    with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _dir|
+  def test_existing_fixtures_read_without_type_override_and_keep_their_line_endings
+    # Criterion 4: the existing list/double fixtures and a flat fixture
+    # read without any type override; sources keep their line endings.
+    {
+      File.join(ROOT, 'doc/user/examples/tsv/signatures.tsv') => :list,
+      File.join(ROOT, 'doc/user/examples/tsv/targets.tsv') => :double,
+      File.join(ROOT, 'fit-fixtures/flat-nav.tsv') => :flat
+    }.each do |file, type|
       before = File.binread(file)
-      message = error_message(read_job(:tsv_set_metadata, file, new_key_field: 'Gene', rename_fields: %w[Gene Score]))
-      assert_not_nil message
-      assert_match(/Duplicate labels/, message)
+      path = dispatcher_result(:tsv_read, file: file).to_s
+      table = TSV.open(path, persist: false)
+      source = TSV.open(file, persist: false)
+      assert_equal type, table.type, "#{File.basename(file)} keeps its annotated type"
+      assert_equal source.fields, table.fields
+      assert_equal source.keys, table.keys
+      source.keys.each { |key| assert_equal source[key], table[key], "#{File.basename(file)}[#{key}]" }
       assert_equal before, File.binread(file)
+      refute before.include?("\r\n"), "#{File.basename(file)} keeps its LF line endings"
     end
+
+    table = TSV.open(dispatcher_result(:tsv_read, file: File.join(ROOT, 'fit-fixtures/flat-nav.tsv')).to_s, persist: false)
+    assert_equal %w[WP01 WP02], table['outbound']
+    assert_equal %w[WP03 WP01], table['return']
   end
 
-  def test_set_metadata_rejects_key_only_rename_colliding_with_a_value_field
-    # Regression: the duplicate-label check only ran inside the
-    # rename_fields branch, so a key-only rename (new_key_field with
-    # rename_fields OMITTED) silently rewrote the source with a key label
-    # equal to an existing value field label.
-    with_tsv("#: :type=:single\n#ID\tScore\nA\t1\n") do |file, _dir|
-      before = File.binread(file)
-      message = error_message(read_job(:tsv_set_metadata, file, new_key_field: 'Score'))
-      assert_not_nil message
-      assert_match(/Duplicate labels/, message)
-      assert_equal before, File.binread(file), 'the collision is rejected before the source is rewritten'
-    end
-  end
-
-  def test_set_metadata_rejects_csv_sources
-    with_tsv("ID,Score\nA,12\n", 'source.csv') do |file, _dir|
-      before = File.binread(file)
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, file, namespace: 'study').run }
-      assert_equal before, File.binread(file)
-    end
+  def test_no_tsv_set_metadata_remains_at_the_export_surface
+    # Criterion 5: the mutation interface is gone from the exported task
+    # surface, and the dispatcher refuses to build a job for it.
+    refute_includes Workspace.tasks.keys.map(&:to_sym), :tsv_set_metadata
+    assert_raise(TaskNotFound) { Workspace.job(:tsv_set_metadata, nil, {}) }
+    assert_raise(TaskNotFound) { LLM.call_workflow(Workspace, :tsv_set_metadata, {file: 'fit-fixtures/navigation.tsv'}) }
   end
 
   # ------------------------------------------------------------------
@@ -480,13 +560,22 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   # tsv_edit
   # ------------------------------------------------------------------
 
+  # tsv_edit is export_exec (live on every call): the harness return_path
+  # yields a temporary file carrying the task's text product, not a
+  # persisted job path — the same contract write/patch/precise_edit have.
+  def edit_return_path_result(**inputs)
+    path = LLM.call_workflow(Workspace, :tsv_edit, inputs.merge(return_path: true)).to_s
+    assert(File.file?(path), 'return_path yields a readable file for export_exec results')
+    path
+  end
+
   def test_edit_field_and_full_row_mutate_source_and_return_updated_output
     with_tsv("#: :type=:double\n#ID\tGene\tScore\nA\tTP53|BRCA1\t1|2\n") do |file, _dir|
-      field_output = run_with_harness_return_path(:tsv_edit, file: file, key: 'A', field: 'Gene', value: 'MYC|ALK')
+      field_output = edit_return_path_result(file: file, key: 'A', field: 'Gene', value: 'MYC|ALK')
       assert_equal [%w[MYC ALK], %w[1 2]], TSV.open(file, persist: false)['A']
       assert_equal File.binread(file), File.binread(field_output)
 
-      row_output = run_with_harness_return_path(:tsv_edit, file: file, key: 'A', row: '[["EGFR"], ["7", "8"]]')
+      row_output = edit_return_path_result(file: file, key: 'A', row: '[["EGFR"], ["7", "8"]]')
       reopened = TSV.open(file, persist: false)
       assert_equal [%w[EGFR], %w[7 8]], reopened['A']
       assert_equal :double, reopened.type
@@ -517,7 +606,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     end
     with_tsv("#: :type=:flat\n#ID\tGene\nA\tTP53|BRCA1\n") do |file, _dir|
       assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'A', field: 'Gene', value: 'x').run }
-      output = run_with_harness_return_path(:tsv_edit, file: file, key: 'A', row: '["EGFR", "MYC"]')
+      output = edit_return_path_result(file: file, key: 'A', row: '["EGFR", "MYC"]')
       assert_equal %w[EGFR MYC], TSV.open(output, persist: false)['A']
       assert_equal %w[EGFR MYC], TSV.open(file, persist: false)['A']
     end
@@ -530,8 +619,8 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       assert_equal before, File.binread(file)
       assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'A', row: '["EG\nFR", "7"]').run }
       assert_equal before, File.binread(file)
-      assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'A', row: '["EG|FR", "7"]').run }
-      assert_equal before, File.binread(file)
+      read_job(:tsv_edit, file, key: 'A', row: '["EG|FR", "7"]').run
+      assert_equal ['EG|FR', '7'], TSV.open(file, persist: false)['A'], 'a list scalar can contain a literal pipe'
     end
     with_tsv("#: :type=:double\n#ID\tGene\nA\tTP53|BRCA1\n") do |file, _dir|
       before = File.binread(file)
@@ -546,8 +635,6 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       before = File.binread(file)
       File.chmod(0o444, file)
       assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'A', field: 'Score', value: '13').run }
-      assert_equal before, File.binread(file)
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, file, new_key_field: 'Sample').run }
       assert_equal before, File.binread(file)
     ensure
       File.chmod(original_mode, file) if original_mode
@@ -564,13 +651,12 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     end
   end
 
-  def test_read_rejects_unusable_source_write_for_info_override_and_edit
+  def test_read_rejects_unusable_source_write_for_edit
     with_tsv("#: :type=:single\n#ID\tScore\nA\t12\n") do |file, dir|
       # Directory permissions are checked explicitly; simulate an unusable directory
       # through a symlink source, which is rejected consistently even when tests run as root.
       link = File.join(dir, 'source-link.tsv')
       File.symlink(file, link)
-      assert_raise(ParameterException) { read_job(:tsv_set_metadata, link, new_key_field: 'Sample').run }
       assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '13').run }
     end
   end
@@ -736,23 +822,276 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     end
   end
 
-  def test_metadata_only_preserves_duplicate_physical_records
-    records = "A\tA|B\t\r\nA\tC\tlast\nB\tD\t"
-    with_tsv("#: :type=:list\n#ID\tGene\tScore\n#{records}") do |file, _|
-      result = read_job(:tsv_set_metadata, file, new_key_field: 'Sample', namespace: 'study').run
-      assert_equal true, result[:physical_records_preserved]
-      assert File.binread(file).end_with?(records), 'physical records must be byte-identical'
+  def test_info_reports_schema_ambiguity_and_row_width_for_a_declared_single_source
+    # Cheap header diagnostics: a single interpretation over several value
+    # fields projects them all onto one scalar slot. Reported, not
+    # enforced; intentional single-field projections are not ambiguous.
+    source = File.join(ROOT, 'fit-fixtures', 'declared-single-multi.tsv')
+    result = info_result(source)
+    ambiguity = result[:schema_ambiguity]
+    assert_not_nil ambiguity, 'the multi-field single projection is disclosed'
+    assert_equal 'single', ambiguity[:materialized_type]
+    assert_equal 3, ambiguity[:physical_value_fields]
+    assert_equal 'Gene', ambiguity[:retained_field]
+    assert_equal %w[Score Cohort], ambiguity[:dropped_fields]
+    assert_equal({status: 'consistent', checked_lines: 2, header_columns: 4}, result[:row_width_check])
+
+    projected = info_result(source, fields: ['Score'])
+    assert_nil projected[:schema_ambiguity], 'an explicit single-field projection is not ambiguous'
+
+    converted = info_result(source, type: 'list')
+    assert_not_nil converted[:schema_ambiguity], 'conversion alone cannot recover discarded physical fields'
+    listed = info_result(source, source_type: 'list')
+    assert_nil listed[:schema_ambiguity], 'reinterpreting the source as list is not ambiguous'
+    assert_equal %w[Gene Score Cohort], listed[:fields]
+  end
+
+  def test_info_row_width_check_reports_inconsistent_rows_and_unsupported_sources
+    with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\nB\tMYC\t2\textra\n") do |file, _|
+      result = info_result(file)
+      check = result[:row_width_check]
+      assert_equal 'inconsistent', check[:status]
+      assert_equal 2, check[:checked_lines]
+      assert_equal 1, check[:mismatched_lines]
+      example = check[:examples].first
+      assert_equal 4, example[:line_number]
+      assert_equal 4, example[:columns]
+    end
+
+    # Quoted newlines are part of a CSV record, not another record.
+    with_tsv("ID,Gene\nA,\"TP53\nMYC\"\n", 'source.csv') do |file, _|
+      result = info_result(file, sep: ',')
+      assert_equal 'consistent', result[:row_width_check][:status]
+      assert_equal 1, result[:physical_input_records]
+    end
+  end
+
+  def test_info_physical_input_records_uses_native_decompression
+    # Count logical records through Open.open, not compressed bytes.
+    require 'zlib'
+    content = "#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\nB\tMYC\t2\n"
+    with_tsv(nil, 'source.tsv.gz') do |file, _|
+      Zlib::GzipWriter.open(file) { |gz| gz.write(content) }
+      result = info_result(file)
+      assert_equal 2, result[:source_rows], 'the parser decompresses on demand'
+      assert_equal 2, result[:physical_input_records]
+      assert_equal 'consistent', result[:row_width_check][:status]
+      schema = info_result(file, schema_only: true)
+      assert_equal %w[Gene Score], schema[:fields]
+      assert_nil schema[:physical_input_records]
+    end
+
+    # CSV sources always carry their column names on the first physical
+    # line (headers: true): that line is metadata, not a record, and must
+    # not suggest a phantom duplicate-key merge.
+    with_tsv("ID,Gene\nA,TP53\nA,MYC\n", 'source.csv') do |file, _|
+      result = info_result(file, sep: ',')
+      assert_equal 1, result[:source_rows], 'duplicate key A collapses'
+      assert_equal 2, result[:physical_input_records], 'the column-name line is not a record'
+    end
+  end
+
+  def test_info_schema_only_stays_scan_free_and_reports_ambiguity_from_the_header
+    with_tsv("#: :type=:single\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _|
+      result = info_result(file, schema_only: true)
+      assert_equal false, result[:counts_computed]
+      assert_nil result[:unique_keys]
+      assert_nil result[:physical_input_records]
+      refute result.key?(:row_width_check), 'schema_only must not scan data records'
+      assert_not_nil result[:schema_ambiguity], 'the ambiguity diagnostic comes from the physical header alone'
+    end
+  end
+
+  def test_csv_single_field_projection_survives_the_read_and_save_contract
+    # CSV sources carry no #: annotations; an explicit single-field single
+    # projection must keep its value (single must not truncate at parse
+    # time), and multi-field single is rejected with the same diagnostic.
+    with_tsv("ID,Gene,Score\nA,TP53,7\n", 'source.csv') do |file, _|
+      path = dispatcher_result(:tsv_read, file: file, type: 'single', sep: ',',
+                               header_hash: '', fields: ['Score']).to_s
+      table = TSV.open(path, persist: false)
+      assert_equal :single, table.type
+      assert_equal %w[Score], table.fields
+      assert_equal '7', table['A']
+
+      rejected = dispatcher_result(:tsv_read, file: file, type: 'single', sep: ',', header_hash: '')
+      assert_kind_of ParameterException, rejected
+      assert_match(/type single keeps one scalar per key/, rejected.message)
     end
   end
 
   def test_schema_only_returns_no_row_counts
     with_tsv("#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n") do |file, _|
-      result = read_job(:tsv_info, file, schema_only: true).run
+      result = info_result(file, schema_only: true)
       assert_equal 'ID', result[:key_field]
       assert_equal %w[Gene Score], result[:fields]
-      assert_equal :list, result[:type]
+      assert_equal 'list', result[:type]
       assert_equal false, result[:counts_computed]
       assert_nil result[:unique_keys]
+    end
+  end
+
+  # Native grammar and interpretation. Do not repair malformed metadata.
+  def test_invalid_space_separated_type_fails_without_rewriting
+    with_tsv("#: :type=:single :cast=:to_f\n#Gene\tScore\nTP53\t2.4\nMYC\t-1.8\n") do |file, _|
+      before = File.binread(file)
+      %i[tsv_info tsv_read].each do |task|
+        error = dispatcher_result(task, file: file)
+        assert_kind_of ParameterException, error
+        assert_match(/Invalid TSV .*type/, error.message)
+      end
+      assert_raise(ParameterException) { read_job(:tsv_query, file, keys: ['TP53']).run }
+      assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'TP53', field: 'Score', value: '7').run }
+      assert_equal before, File.binread(file)
+    end
+  end
+
+  def test_native_options_with_spaces_in_values
+    with_tsv("#: :type=:single#:cast=:to_f#:namespace=My Scientific Project\n#Gene\tScore\nTP53\t2.4\n") do |file, _|
+      info = info_result(file)
+      assert_equal 'single', info[:type]
+      assert_equal 'to_f', info[:cast]
+      assert_equal 'My Scientific Project', info[:namespace]
+      path = dispatcher_result(:tsv_read, file: file).to_s
+      table = TSV.open(path, persist: false)
+      assert_equal 2.4, table['TP53']
+      assert_equal 'My Scientific Project', table.namespace
+      assert_nil info[:header_options_note]
+    end
+  end
+
+  def test_source_type_is_distinct_from_result_type_across_exported_calls
+    with_tsv("#: :type=:single#:namespace=study\n#Sample\tGene\tScore\nS1\tTP53\t7.2\n") do |file, _|
+      before = File.binread(file)
+      assert_kind_of ParameterException, dispatcher_result(:tsv_read, file: file, type: 'list')
+      opts = {file: file, source_type: 'list', type: 'double'}
+      info = info_result(file, source_type: 'list', type: 'double')
+      assert_equal 'single', info[:declared_type]
+      assert_equal 'list', info[:source_type]
+      assert_equal 'double', info[:type]
+      assert_equal %w[Gene Score], info[:fields]
+      path = dispatcher_result(:tsv_read, **opts).to_s
+      table = TSV.open(path, persist: false)
+      assert_equal [['TP53'], ['7.2']], table['S1']
+      query_path = dispatcher_result(:tsv_query, **opts.merge(keys: ['S1'])).to_s
+      query = JSON.parse(File.read(query_path))
+      assert_equal table['S1'], query['queries'].first['value']
+      assert_equal before, File.binread(file)
+    end
+  end
+
+  def test_literal_pipe_conversion_vs_reinterpretation
+    with_tsv("#: :type=:list\n#ID\tNote\nA\tfirst|second\n") do |file, _|
+      converted = read_job(:tsv_query, file, keys: ['A'], type: 'double').run
+      assert_equal [['first|second']], converted[:queries].first[:value]
+      # Native in-memory conversion is valid, but the canonical double TSV
+      # format cannot encode a literal pipe inside a single sub-value.
+      error = dispatcher_result(:tsv_read, file: file, type: 'double')
+      assert_kind_of ParameterException, error
+      path = dispatcher_result(:tsv_read, file: file, source_type: 'double').to_s
+      assert_equal [%w[first second]], TSV.open(path, persist: false)['A']
+    end
+  end
+
+  def test_native_declared_defaults_are_not_shadowed
+    with_tsv("#: :type=:double#:sep2=;#:merge=false\n#ID\tScore\nA\t1;2\nA\t3;4\n") do |file, _|
+      q = read_job(:tsv_query, file, keys: ['A']).run
+      assert_equal [%w[3 4]], q[:queries].first[:value]
+      path = dispatcher_result(:tsv_read, file: file).to_s
+      assert_equal [%w[3 4]], TSV.open(path, persist: false)['A']
+      q = read_job(:tsv_query, file, keys: ['A'], merge: 'true').run
+      assert_equal [%w[1 2 3 4]], q[:queries].first[:value]
+    end
+  end
+
+  def test_unmarked_header_and_bounded_width_examples
+    with_tsv("ID\tValue\n" + (1..30).map { |i| "K#{i}\tv\textra\n" }.join) do |file, _|
+      info = info_result(file, unmarked_header: true, source_type: 'list')
+      assert_equal 'ID', info[:key_field]
+      assert_equal 30, info[:physical_input_records]
+      assert_equal 30, info[:row_width_check][:mismatched_lines]
+      assert_equal 5, info[:row_width_check][:examples].length
+      assert_equal 2, info[:row_width_check][:examples].first[:line_number]
+    end
+  end
+
+  def test_gzip_native_type_override_and_canonical_metadata
+    require 'zlib'
+    with_tsv('', 'source.tsv.gz') do |file, _|
+      Zlib::GzipWriter.open(file) { |gz| gz.write("#: :type=:single#:namespace=My Project\n#ID\tGene\tScore\nA\tTP53\t7\n") }
+      before = File.binread(file)
+      info = info_result(file, schema_only: true, source_type: 'list')
+      assert_equal %w[Gene Score], info[:fields]
+      assert_equal 'My Project', info[:namespace]
+      path = dispatcher_result(:tsv_read, file: file, source_type: 'list').to_s
+      assert_equal %w[TP53 7], TSV.open(path, persist: false)['A']
+      assert_equal before, File.binread(file)
+    end
+  end
+
+  def test_edit_refuses_ambiguous_duplicate_ragged_or_reinterpreted_sources
+    ["#: :type=:single\n#ID\tGene\tScore\nA\tTP53\t7\n",
+     "#: :type=:list\n#ID\tGene\nA\tTP53\nA\tMYC\n",
+     "#: :type=:list\n#ID\tGene\tScore\nA\tTP53\nB\tMYC\t2\n"].each do |content|
+      with_tsv(content) do |file, _|
+        assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'A', field: 'Gene', value: 'MYC').run }
+        assert_equal content, File.binread(file)
+      end
+    end
+    with_tsv("#: :type=:list\n#ID\tGene\nA\tTP53\n") do |file, _|
+      before = File.binread(file)
+      assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'A', field: 'Gene', value: 'MYC', type: 'double').run }
+      assert_equal before, File.binread(file)
+    end
+  end
+
+  def test_native_csv_list_and_single_projection_and_multiline_refusal
+    with_tsv("ID,Gene,Score\nA,TP53,7\n", 'source.csv') do |file, _|
+      path = dispatcher_result(:tsv_read, file: file, sep: ',', type: 'list').to_s
+      assert_equal %w[TP53 7], TSV.open(path, persist: false)['A']
+      path = dispatcher_result(:tsv_read, file: file, sep: ',', field: 'Score').to_s
+      assert_equal '7', TSV.open(path, persist: false)['A']
+    end
+    with_tsv("ID,Note\nA,\"first\nsecond\"\n", 'source.csv') do |file, _|
+      assert_kind_of ParameterException, dispatcher_result(:tsv_read, file: file, sep: ',', type: 'list')
+    end
+  end
+
+  def test_exported_info_observes_changed_content_with_stale_sidecar
+    with_tsv("#: :type=:single\n#ID\tValue\nA\t1\n") do |file, _|
+      require 'digest'
+      File.write(file + '.md5', Digest::MD5.file(file).hexdigest)
+      original_time = File.mtime(file)
+      first = info_result(file)
+      File.write(file, "#: :type=:list\n#ID\tValue\tOther\nA\t1\t2\n")
+      File.utime(original_time, original_time, file)
+      # Guarantee the sidecar is observably older even on coarse clocks.
+      File.utime(original_time - 60, original_time - 60, file + '.md5')
+      second = info_result(file)
+      assert_equal 'single', first[:type]
+      assert_equal 'list', second[:type]
+      assert_equal %w[Value Other], second[:fields]
+    end
+  end
+
+  # ------------------------------------------------------------------
+  # tsv_edit liveness: it is export_exec, so an identical re-request after
+  # an ordinary external operation restores the source bytes must re-apply
+  # the write, not replay a done job from the job store.
+  # ------------------------------------------------------------------
+
+  def test_exported_edit_rerun_after_external_revert_reapplies_the_write
+    with_tsv("#: :type=:single\n#Gene\tScore\nTP53\t2.4\nMYC\t-1.8\n") do |file, _dir|
+      original = File.binread(file)
+      LLM.call_workflow(Workspace, :tsv_edit, {file: file, key: 'TP53', field: 'Score', value: '7'})
+      assert_equal '7', TSV.open(file, persist: false)['TP53']
+
+      File.binwrite(file, original)
+      assert_equal '2.4', TSV.open(file, persist: false)['TP53']
+
+      LLM.call_workflow(Workspace, :tsv_edit, {file: file, key: 'TP53', field: 'Score', value: '7'})
+      assert_equal '7', TSV.open(file, persist: false)['TP53'],
+                   'the identical re-request re-applies the write (export_exec runs live on every call)'
     end
   end
 
