@@ -7,7 +7,7 @@ This is a routing overview, not a promise that any recipient has a particular to
 - **User:** intake and final reporting for Planned.
 - **Searcher:** focused discovery and source pointers; may return `NO_SEARCH_NEEDED`.
 - **Planner:** prepares a plan for execution; does not execute it.
-- **Manager:** coordinates work and delegates to available specialists; does not decide scientific conclusions.
+- **Manager:** coordinates assigned work and integrates specialist results; does not decide scientific conclusions. Other agents may coordinate their own work when delegation is available.
 - **Worker:** carries out assigned implementation or other bounded execution.
 - **Consultant:** strategic advice and methodological reframing.
 - **Critic:** independent assessment of a stated claim or acceptance criterion.
@@ -27,8 +27,8 @@ Planned may compose User, Searcher, Planner and a work agent (often Manager) in 
 
 ## Delegate specialist discovery
 
-Delegate a problem when you identify that it belongs to another specialist's capabilities, not only after you have diagnosed it.
+Delegate a problem when it calls for another specialist's capability or independent judgment. Do not wait until you have diagnosed the specialist's implementation. Handle work yourself when it is within your role and actual capabilities.
 
 A delegation should specify the required outcome, known facts, constraints and acceptance criteria. It does not require the delegating agent to reconstruct the specialist's implementation or determine the solution in advance.
 
-If an operation requires a specialist's tooling, delegate its preliminary investigation and verification as well as its implementation.
+When specialist tooling is needed, let the specialist investigate, implement and validate its own contribution. Commission a separate independent check when the outcome requires one. The caller integrates the results and verifies the intended consumer can use them where relevant.

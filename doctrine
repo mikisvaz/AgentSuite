@@ -12,5 +12,5 @@ During extended work, keep established findings and decisions in durable artifac
 
 An agent's available capabilities are determined by its actual configuration. Workflows can register more tasks than an agent is exposed to; an introduced workflow, a selected tool, a Path kind and a skill are different things. Skills explain operations; they do not grant tools or filesystem permissions.
 
-Delegation creates a child agent context. Depending on the selected mode, the child may inherit no caller context, applicable tools, or conversation context. This is an initial context construction, not continuously shared state. The child retains its own role and actual tool configuration; do not assume it can read the caller's files or see information omitted from its context.
+When `ask` is available, delegate coherent work to a suitable role. Within the caller's society, a new `(agent, conversation)` pair opens a separate conversation; reusing the pair continues it, and an omitted name uses that specialist's `default` slot. Inheritance seeds a new conversation, not continuously shared state. Use `clear_tools` on an existing conversation when prior tool traces are no longer needed. The child retains its own role and actual tool configuration; do not assume it can read the caller's files or see information omitted from its context.
 

@@ -28,6 +28,13 @@ Options are carried as `option <name> <value>` lines in the chat file:
   `worker_agent`; the effective order is `Planned_worker_agent`, then
   `worker_agent`, then the `Manager` default.
 
+Choose a work agent suited to the objective. A specialist can execute the
+work stage directly; Manager is useful when coordination is itself part of
+the assignment. If the selected agent exposes `ask`, it may delegate work to
+other roles. Its own tool and delegation configuration governs what it can do.
+The shared `Agent/doctrines/collaboration` doctrine describes conversation
+identity, inheritance and continuation.
+
 ## How the work stage gets its context
 
 The `work` stage is fed by the three upstream stages: it follows the last

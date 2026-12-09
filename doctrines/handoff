@@ -70,8 +70,11 @@ when the environment changes.
 
 Resume an interrupted bout from a compact packet stating what was done, what
 the evidence showed, what changed, what remains, unresolved decisions and the
-paths needed to continue. Do not rely on memory or require the next agent to
-scroll a long transcript to reconstruct the state.
+paths needed to continue. On continuation of the same named conversation,
+supply the changes and next objective rather than restating the full assignment, while retaining any decision-critical facts that the recipient needs.
+Before clearing old tool traces, retain any findings, decisions and references
+needed by the next bout. A separate conversation requires a self-contained
+handoff; do not assume it sees the earlier discussion.
 
 ## Reply sentinel from discovery roles
 

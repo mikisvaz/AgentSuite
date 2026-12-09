@@ -2,10 +2,27 @@ system:
 
 # Delegation and shared context
 
-A delegated agent runs in its own context. Scout's inheritance selection can seed a child with the caller's tools or conversation, but does not make the two conversations continuously identical. Tool availability, filesystem access and introduced workflows must be read from the actual recipient configuration.
+Delegate to obtain specialist capability, independent judgment or a useful division of work. Give the specialist the problem and the required result, not a reconstruction of its method. Do work directly when it is within your role and capability and delegation adds no value. A specialist with `ask` can in turn delegate; Manager is not a mandatory intermediary.
 
 A job or artifact path can identify evidence without making it readable in the recipient's environment. When a task depends on information outside the recipient's context, the delegation message can supply the relevant facts or an accessible retrieval route. Named Cortex conversations and artifacts are another possible shared surface when Cortex is available.
 
 A delegation receipt identifies the execution that produced a reply; it does not embed the entire child transcript. More detailed provenance can be inspected through the available job and ChatAnalyst interfaces.
 
-A delegation addresses a conversation with an agent under a particular name. If no name is given, `default` is used. An existing conversation may be continued, retaining its accumulated context. Only one agent can work on a given conversation at a time.
+## Choosing the conversation
+
+A conversation is a continuing strand of work in the caller's society, identified by `agent` and `conversation`. Omission uses the specialist's `default` slot; it does not start a fresh chat. Give independent assignments distinct meaningful names. Reuse the same name for refinements and follow-ups to the same work. In one round, issue at most one delegation to each conversation: a collision rejects the delegation batch.
+
+## Choosing inheritance
+
+At creation the specialist's own `start_chat` is applied first:
+
+- `none`: no caller chat context. Suitable for self-contained assignments and independent verification; include the question and accessible source inputs.
+- `tools` (default): copies declarative tooling from the caller's whole current chat, not its investigation history. Use when project-specific tool declarations are needed.
+- `conversation`: copies the caller's conversation beyond its own `start_chat`. Use when the specialist needs that history; it does not automatically include the caller's baseline tools.
+- `clear_tools`: on an existing conversation, omit earlier tool calls and outputs from the model context while retaining the saved history and provenance. On a new name it seeds like `conversation`, not `none`.
+
+Continuation retains the child's accumulated history; changing `none`, `tools` or `conversation` does not reseed it or import newly declared tools. Inheritance does not share live state or grant filesystem access. Check actual recipient capabilities when they matter.
+
+## Continuing a bout
+
+Continue the specialist that already understands the work when its next assignment builds on that understanding. At a natural phase boundary, use `clear_tools` if the necessary findings, decisions and evidence locations have been retained and the next step does not depend on the old tool traffic. Keep the traces when diagnosing prior calls, inspecting their results or recovering unrecorded state. Supply a short update with what changed and the next objective; do not repeat the entire work order. For independent verification, start a separate named conversation with `none` when the required capabilities are already available, or `tools` if project declarations are needed. Supply source evidence and the acceptance criterion without the producer's conclusion when that conclusion would bias the check.
