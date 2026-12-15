@@ -1,7 +1,23 @@
+require 'shellwords'
+
 module FitAgent
+  # Root-level evaluator files are never execution inputs. Keep rubrics next
+  # to the use-case directory, not inside it.
+  EVALUATOR_FILES = %w[analyze.chat analysis.chat].freeze
+
+  def self.check_scenario_directory(directory)
+    raise ParameterException, "Expected a use-case directory, not a job result: #{directory}" unless File.directory?(directory)
+    misplaced = EVALUATOR_FILES.select do |name|
+      path = File.join(directory.to_s, name)
+      File.exist?(path) || File.symlink?(path)
+    end
+    unless misplaced.empty?
+      raise ParameterException, "Move #{misplaced.join(', ')} outside the use-case directory and pass --evaluation to analyze/bundle. Evaluator material must not affect execution identity."
+    end
+  end
   input :agents, :path, 'Path to agent definitions'
   input :use_case, :path, 'Path to use case dir', nil, required: true
-  input :endpoint, :select, 'Endpoint to use for both the run and the analyst', nil, hidden: true
+  input :endpoint, :select, 'Endpoint for the working agent', nil, hidden: true
   input :main_agent, :string, 'Main agent to run', 'MainAgent'
   input :repo, :path, 'Optional target repository to stage inside the sandbox (copied or linked per repo_mode)', nil
   input :repo_mode, :select, 'How to stage :repo (copy = isolated snapshot, link = shared, live, git = clone if repo or copy)', 'copy', hidden: 'true'
@@ -10,12 +26,8 @@ module FitAgent
 
     agents = Path.setup(agents.to_s).find if agents
 
-    # Accept a use_case JOB path (result file of a previous FitAgent#use_case
-    # run): remap to the staged use_case dir inside that job so analyze can be
-    # re-invoked over an existing run without re-staging from a result file.
     use_case = Path.setup(use_case.to_s).find
-    staged = use_case.to_s.sub(/\.info$/, '') + '.files/sandbox/use_case'
-    use_case = staged if Open.directory?(staged) && ! Open.directory?(use_case)
+    FitAgent.check_scenario_directory(use_case)
 
     Open.mkdir files_dir
     # Stage the target repository, if any, so the agent actually works on the
@@ -27,12 +39,13 @@ module FitAgent
 
       case repo_mode.to_s
       when 'link'
+        FitAgent.check_scenario_directory(repo)
         Open.ln_s(repo.realpath, target) unless Open.exists?(target)
       else
         if Open.directory?(repo['.git']) && repo_mode == 'git'
           CMD.cmd("git clone -q --no-hardlinks '#{repo}' #{target}")
         else
-          CMD.cmd_log("rsync -a --exclude main.chat.files --exclude .git --exclude tmp --exclude etc/AI '#{repo}/' #{target}/")
+          CMD.cmd_log("rsync -a --exclude main.chat.files --exclude .git --exclude tmp --exclude etc/AI --exclude /analyze.chat --exclude /analysis.chat #{Shellwords.escape(repo.to_s + '/')} #{Shellwords.escape(target.to_s + '/')}")
         end unless Open.exists?(target)
         # Never let endpoint credentials travel with a staged repository copy.
         Open.rm_rf target['etc/AI'].find if Open.exists?(target['etc/AI'].find)
@@ -43,6 +56,8 @@ module FitAgent
       sandbox = file('sandbox')
     end
 
+    # Old partial job directories may predate the evaluator separation.
+    FitAgent::EVALUATOR_FILES.each { |name| FileUtils.rm_rf(File.join(sandbox.to_s, name)) } unless repo && repo_mode.to_s == 'link'
     set_info :sandbox, sandbox
 
     log :copy_use_case, 'Preparing use case'
@@ -107,11 +122,12 @@ default: :current
     
     introduced = []
 
-    agents = Path.setup(agents.to_s)
+    # Discover actual staged agent definitions, including scenario-local ones.
+    staged_agents = sandbox.Agent
 
     chat_files = []
     chat_files << sandbox['main.chat'] if sandbox['main.chat'].exists?
-    chat_files += agents.glob("**/start_chat") if agents.exists?
+    chat_files += staged_agents.glob("**/start_chat") if staged_agents.exists?
     chat_files.each do |f|
       next unless File.file?(f.to_s)
       Open.read(f).scan(/^\s*(?:introduce|tool):\s*(\S+)/).each do |m|
@@ -168,17 +184,17 @@ default: :current
 
 
   dep :use_case
-  input :instructions, :text, "Instructions for the ChatAnalyst, defaults to use case instructions or default instructions"
+  input :instructions, :text, "Explicit instructions for the ChatAnalyst; override evaluation file"
+  input :evaluation, :file, "Evaluator chat outside the use-case directory", nil
   input :experiment, :string, "Experiment tag recorded in the report header for cross-repo bookkeeping", "Default"
-  input :endpoint_analyst, :select, 'Endpoint used by the analyst AND forwarded to the use_case dep (fixpoint of the same name)', :default, hidden: true
+  input :endpoint_analyst, :select, 'Endpoint used only by ChatAnalyst', :default, hidden: true
   extension :md
-  task :analyze => :text do |instructions,experiment,endpoint|
+  task :analyze => :text do |instructions,evaluation,experiment,endpoint_analyst|
     use_case = dependencies.first
     sandbox = Path.setup(use_case.info[:sandbox] || use_case.file('sandbox'))
     main_chat = sandbox['main.chat']
-    analyze_chat = sandbox['analyze.chat']
 
-    analyst = LLM.load_agent :ChatAnalyst, endpoint: endpoint
+    analyst = LLM.load_agent :ChatAnalyst, endpoint: endpoint_analyst
     analyst.save_file = file('analysis.chat')
     Chat.allow_job use_case
 
@@ -186,8 +202,8 @@ default: :current
 
     if instructions && ! instructions.strip.empty?
       analyst.user instructions
-    elsif analyze_chat.exists?
-      analyst.follow LLM.chat(analyze_chat)
+    elsif evaluation
+      analyst.follow LLM.chat(evaluation)
     else
       analyst.user <<-EOF
 Analyse the chat to evaluate following this criteria:
@@ -208,7 +224,8 @@ Below is the Use Case report
     analyst.file use_case.path
 
     analyst.user <<-EOF
-The Use Case was ran here: #{use_case.file('sandbox')}, and chat file is here: #{main_chat}.
+The Use Case was run here: #{sandbox}, and chat file is here: #{main_chat}.
+Treat the completed execution as evidence: do not modify it. Return your assessment as the analysis job result.
     EOF
 
     Misc.in_dir sandbox do
@@ -220,11 +237,15 @@ The Use Case was ran here: #{use_case.file('sandbox')}, and chat file is here: #
 
   input :skip_analysis, :boolean, 'Do not run the analysis step, just bundle the use_case'
   dep :use_case
-  dep :analyze do |jobname,options|
-    if options[:skip_analysis]
-      nil
-    else
-      options
+  dep :analyze do |jobname,options,dependencies|
+    unless options[:skip_analysis]
+      # Evaluate exactly the run this bundle exports, including when the
+      # caller supplied an existing Step with a native dependency override.
+      if options.key?('FitAgent#use_case') || options.key?(:'FitAgent#use_case')
+        options.merge('FitAgent#use_case' => dependencies.first)
+      else
+        options
+      end
     end
   end
   task :bundle => :array do |skip_analysis|
@@ -235,14 +256,21 @@ The Use Case was ran here: #{use_case.file('sandbox')}, and chat file is here: #
 
     unless skip_analysis
       analyze = step(:analyze)
+      unless analyze.step(:use_case).path.to_s == use_case.path.to_s
+        raise ParameterException, 'Analysis and bundle refer to different executions'
+      end
       file('analyze.md').write analyze.load
+      transcript = analyze.file('analysis.chat')
+      Open.cp transcript, file('analysis.chat') if Open.exists?(transcript)
     end
 
     sandbox = Path.setup(use_case.info[:sandbox])
     target = file('files')
     Open.mkdir target
 
-    CMD.cmd("cd '#{sandbox}' && find . -type f -newer '#{use_case.files_dir}' -print0 | rsync -av --files-from=- --from0 ./ '#{target}'")
+    # Do not export materialized endpoint keys from any etc/AI directory.
+    # This is a review bundle, not a complete or secret-scanned state snapshot.
+    CMD.cmd("cd #{Shellwords.escape(sandbox.to_s)} && find . -path '*/etc/AI' -prune -o -type f -newer #{Shellwords.escape(use_case.files_dir.to_s)} -print0 | rsync -av --files-from=- --from0 ./ #{Shellwords.escape(target.to_s)}")
 
     files
   end

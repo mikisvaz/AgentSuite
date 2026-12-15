@@ -11,7 +11,6 @@ entries live in `FitAgent/README.md`; user-facing usage is in
 ```
 <job>.files/sandbox/          (or <job>.files/<repo-name>/ when repo is given)
   main.chat                   the blind task, left holding the full transcript
-  analyze.chat                optional scoring criteria consumed by analyze
   <use case data files>       anything else the use case directory contains
   etc/AI/                     endpoint definitions, keys materialized from env
   etc/path_maps               path-map config (default: :current) so inner
@@ -69,8 +68,8 @@ effective sandbox path in the job info (`sandbox` key), which is how
 
 | Task | Defined at | Notes |
 |---|---|---|
-| `use_case` | `lib/FitAgent/tasks/use_case.rb:9` | staging + `scout-ai agent ask` subprocess; remaps a previous `use_case` job path to its staged `<job>.files/sandbox/use_case` |
-| `analyze` | `lib/FitAgent/tasks/use_case.rb:177` | `dep :use_case`; ChatAnalyst instruction resolution order: `instructions` input → sandbox `analyze.chat` → built-in default criteria |
+| `use_case` | `lib/FitAgent/tasks/use_case.rb` | staging + `scout-ai agent ask`; only worker inputs; continuation via `repo` |
+| `analyze` | `lib/FitAgent/tasks/use_case.rb` | `dep :use_case`; instructions → explicit evaluation file → built-in default; see [Scenario evaluation](ScenarioEvaluation.md) |
 | `agent_ask` | `lib/FitAgent/tasks/agent_ask.rb:4` | `return_tool_calls: true`; strips `assistant`/`system`/`tool` roles from the task chat |
 | `evaluate_agent` | `lib/FitAgent/tasks/agent_ask.rb:15` | `dep :agent_ask`; runs the `FitAgent` evaluator persona with `agent.workflow = nil` (tools detached) |
 | (fit-era, unrequired) | `lib/FitAgent/tasks/other.rb` | `compare`, `evolve`, `catalogue`, `override`, `score`, `run_arms`, `fit` — not reachable from `workflow.rb` |
@@ -89,8 +88,8 @@ Known quirks, verified against code, that the tests exercise:
   `agent_ask.rb:6` is immediately overwritten by the reassignment at L7)
   and raises `No agent found with name none`;
 - the `exclude` input on `use_case` is declared but unconsumed: the rsync
-  call at `use_case.rb:35` applies its own fixed `--exclude` set;
+  call applies its own fixed `--exclude` set;
 - `endpoint_analyst` on `analyze` does not reach the `use_case` dep — pair
   it with `endpoint` when the inner run must use the same endpoint;
-- `analysis.chat` is saved relative to the process working directory at
-  execution time (`analyst.save('analysis.chat')`).
+- `analysis.chat` is saved in the analysis job files directory; the analyst
+  currently executes in the original sandbox for path resolution.
