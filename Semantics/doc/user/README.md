@@ -2,7 +2,7 @@
 
 Start in the project checkout that owns the entities. Load Semantics and call `list_entities` in the process that will evaluate the properties. A fresh consumer process must load the project workflow and its entity definitions. Use the reported `constant` as `entity_type` when passing a type between agents. A unique short CamelCase name or snake_case alias also works. An ambiguous alias produces an error listing the qualified alternatives.
 
-Discovery reports property names, dispatch modes, persistence flags and Ruby parameter signatures. For entity definitions in the Scout draft or promoted layout, `source.definition` identifies the file where the constant was defined. A property's `source` points to a matching draft by filename under that checkout. It is a navigation hint. Inline properties can have a null source. Paths under the Semantics checkout are relative to that checkout. Foreign checkout paths are absolute.
+Discovery reports property names, dispatch modes, persistence flags and Ruby parameter signatures. `source.definition` and `source.definition_line` identify the loaded entity constant, including inline definitions in `workflow.rb`. With the scout-gear declaration-location registry, each property reports `source`, `source_line` and `source_kind: declaration` for its registered block (the original task body for `property_task` and its generated accessors). For other generated properties this may be the generating framework code, not an underlying scientific task. On older gear versions, or if the declaration file cannot be located, a matching draft is reported as `source_kind: draft_hint` with no line; otherwise the property source is null. Paths within the working project are relative to it; other paths are absolute. These are navigation metadata, not permission grants or evidence of any particular data dependency.
 
 ## Evaluate a property
 
@@ -16,7 +16,7 @@ scout workflow task "$SEMANTICS" entity_list_property \
   --entity_type Gene --entities $'TP53\nKRAS' --property pubmed_articles
 ```
 
-For a property with arguments, supply a JSON object such as `--arguments '{"max":3}'`. Names are taken from the property signature. Supply positional parameters from left to right without gaps. Required keywords must be present. Extra keys require a property that accepts arbitrary keywords. An invalid call raises a parameter error before property execution. A declared output_dir keyword defaults to the job’s property_output directory.
+For a property with arguments, supply a JSON object such as `--property_arguments '{"max":3}'`. Names are taken from the property signature. Supply positional parameters from left to right without gaps. Required keywords must be present. Extra keys require a property that accepts arbitrary keywords. An invalid call raises a parameter error before property execution. A declared output_dir keyword defaults to the job’s property_output directory.
 
 ## Interpret the result
 
@@ -36,3 +36,9 @@ Receipts identify the Semantics job and its effective arguments. Cached jobs cre
 ## Troubleshooting for Agents
 
 When the ScoutCoder agent develops new entities and entity properties, these are not automatically made available until a workflow reload is done with 'reload_workflow'. New tasks are not made available during a running inference bout even after a workflow reload, but it will make them available for new inferences, like a new delegation.
+
+## Named lists and maps
+
+See [Entity collections](Collections.md) for typed file-backed entity sets,
+set algebra, TSV extraction, and property evaluation on named collections.
+The inline query interfaces remain available for small inputs.

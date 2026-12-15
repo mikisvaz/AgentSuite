@@ -9,10 +9,6 @@ module Semantics
 
     module_function
 
-    # Checkout root derived from this file (lib/Semantics/tasks/), NOT from
-    # the process working directory: jobs and tests may run from anywhere.
-    CHECKOUT_ROOT = File.expand_path('../../..', __dir__)
-
     # Registry-driven entity discovery, mirroring ScoutCoder's
     # EntityDefinitionSupport.entity_modules: Entity::MODULES is the
     # authoritative runtime registry of every module that extended Entity in
@@ -45,24 +41,40 @@ module Semantics
       'both'
     end
 
-    # Anchor draft lookup at the registered constant's definition. A matching
-    # draft is a navigation hint; Scout's registry only retains block parameters.
+    # Report actual constant locations even for inline workflow definitions.
+    # Conventional draft files are still useful navigation hints, not proof
+    # of where an executed property was declared.
     def entity_source_metadata(mod)
-      file, = Object.const_source_location(mod.name)
+      file, line = Object.const_source_location(mod.name)
       return unless file && File.file?(file)
       definition = File.expand_path(file)
       match = definition.match(%r{\A(.+)/(?:share/entities|lib/[^/]+/entity)/([^/]+)\.rb\z})
-      return unless match
-      root, basename = match.captures
-      property_dir = File.join(root, 'share', 'entity_properties', basename)
-      drafts = Dir.glob(File.join(property_dir, '**', '*.rb')).sort
-      { definition: relative_to_checkout(definition),
-        property_files: drafts.map { |draft| relative_to_checkout(draft) } }
+      drafts = if match
+                 root, basename = match.captures
+                 Dir.glob(File.join(root, 'share', 'entity_properties', basename, '**', '*.rb')).sort
+               else
+                 []
+               end
+      { definition: source_path(definition), definition_line: line,
+        property_files: drafts.map { |draft| source_path(draft) } }
     end
 
-    def relative_to_checkout(path)
-      path = path.to_s
-      path.start_with?(CHECKOUT_ROOT + File::SEPARATOR) ? path.delete_prefix(CHECKOUT_ROOT + File::SEPARATOR) : path
+    def source_path(path)
+      absolute = File.expand_path(path)
+      prefix = File.expand_path(Dir.pwd).sub(%r{/+$}, '') + File::SEPARATOR
+      absolute.start_with?(prefix) ? absolute.delete_prefix(prefix) : absolute
+    end
+
+    def property_source_metadata(mod, property, source)
+      # A generated accessor's Method#source_location points to the Entity
+      # implementation, not to the property block. Use the native registry.
+      location = mod.property_sources[property] if mod.respond_to?(:property_sources)
+      if location && File.file?(location.first)
+        return { source: source_path(location.first), source_line: location.last,
+                 source_kind: 'declaration' }
+      end
+      draft = source && source[:property_files].find { |file| File.basename(file, '.rb') == property.to_s }
+      { source: draft, source_line: nil, source_kind: (draft ? 'draft_hint' : nil) }
     end
 
     # One record per registered entity module: names, base kind, and every
@@ -74,9 +86,11 @@ module Semantics
         source = entity_source_metadata(mod)
         { entity: entity_name(mod), constant: mod.name,
           entity_workflow: (defined?(EntityWorkflow) && EntityWorkflow === mod),
+          formats: Entity.formats.select { |_, type| type == mod }.keys.map(&:to_s).sort,
+          annotations: mod.annotations.map(&:to_s),
           properties: props.keys.sort_by{|k| k.to_s }.collect do |prop|
             { property: prop.to_s,
-              source: source && source[:property_files].find { |file| File.basename(file, '.rb') == prop.to_s },
+              **property_source_metadata(mod, prop, source),
               dispatch: effective_dispatch(mod, prop),
               persisted: !!(mod.respond_to?(:persisted?) && mod.persisted?(prop)),
               parameters: (props[prop] || []).collect { |kind, pname| { kind: kind.to_s, name: pname.to_s } } }

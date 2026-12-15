@@ -59,18 +59,18 @@ class TestSemanticsEntityProperty < Test::Unit::TestCase
     job = Semantics.job(:entity_property, entity_type: @entity_type,
                                           entity: '7',
                                           property: 'probe_value',
-                                          arguments: '{"factor": 5}')
+                                          property_arguments: '{"factor": 5}')
     job.clean
     record = job.run
     assert_equal 'done', record[:status], "error: #{record[:error].inspect}"
-    assert_equal 35, record[:result], 'positional opt argument not forwarded from arguments JSON'
+    assert_equal 35, record[:result], 'positional opt argument not forwarded from property_arguments JSON'
   end
 
   def test_arguments_string_kwarg_is_forwarded
     job = Semantics.job(:entity_property, entity_type: @entity_type,
                                           entity: '8',
                                           property: 'probe_value',
-                                          arguments: '{"factor": 10}')
+                                          property_arguments: '{"factor": 10}')
     job.clean
     record = job.run
     assert_equal 'done', record[:status], "error: #{record[:error].inspect}"
@@ -102,7 +102,7 @@ class TestSemanticsEntityProperty < Test::Unit::TestCase
     job = Semantics.job(:entity_property, entity_type: @entity_type,
                                           entity: 'boom',
                                           property: 'probe_value',
-                                          arguments: '{"factor": 3}')
+                                          property_arguments: '{"factor": 3}')
     job.clean
     record = job.run
     assert_equal 'error', record[:status]
@@ -114,10 +114,10 @@ class TestSemanticsEntityProperty < Test::Unit::TestCase
 
   def test_binding_and_literal_entity
     inputs = { entity_type: @entity_type, property: 'probe_arguments', entity: 'README.md' }
-    job = Semantics.job(:entity_property, inputs.merge(arguments: '{"required":false,"optional":0}'))
+    job = Semantics.job(:entity_property, inputs.merge(property_arguments: '{"required":false,"optional":0}'))
     assert_equal ['README.md', 1, 2, false, 0], job.clean.run[:result]
     ['{}', '{"required":1,"second":4}', '{"required":1,"typo":0}'].each do |args|
-      assert_raise(ParameterException) { Semantics.job(:entity_property, inputs.merge(arguments: args)).clean.run }
+      assert_raise(ParameterException) { Semantics.job(:entity_property, inputs.merge(property_arguments: args)).clean.run }
     end
   end
 
@@ -143,7 +143,7 @@ class TestSemanticsEntityProperty < Test::Unit::TestCase
     job = Semantics.job(:entity_property, entity_type: @entity_type,
                                           entity: '7',
                                           property: 'probe_value',
-                                          arguments: 'not json')
+                                          property_arguments: 'not json')
     assert_raise ParameterException do
       job.run
     end

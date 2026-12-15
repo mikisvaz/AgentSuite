@@ -45,11 +45,11 @@ class TestSemanticsEntityListProperty < Test::Unit::TestCase
     @entity_type = 'probe_list_widget'
   end
 
-  def run_list(property, entities: %w[4 2], arguments: nil)
+  def run_list(property, entities: %w[4 2], property_arguments: nil)
     job = Semantics.job(:entity_list_property, entity_type: @entity_type,
                                                property: property,
                                                entities: entities,
-                                               arguments: arguments)
+                                               property_arguments: property_arguments)
     job.clean
     job.run
   end
@@ -84,9 +84,13 @@ class TestSemanticsEntityListProperty < Test::Unit::TestCase
   end
 
   def test_arguments_are_forwarded_for_scalar_property
-    result = run_list('probe_doubled', arguments: '{"factor": 10}')
+    result = run_list('probe_doubled', property_arguments: '{"factor": 10}')
     assert_equal 'per_entity', result[:dispatch_mode]
     assert_equal [40, 20], result[:records].collect { |r| r[:result] }
+    assert_equal 10, result[:receipt][:dispatched][:arguments][:factor]
+    default = run_list('probe_doubled')
+    assert_not_equal default[:receipt][:job][:path], result[:receipt][:job][:path]
+    assert_equal [8, 4], default[:records].map { |r| r[:result] }
   end
 
   def test_one_failure_never_blocks_the_rest
@@ -114,7 +118,7 @@ class TestSemanticsEntityListProperty < Test::Unit::TestCase
   def test_scalar_failure_does_not_replay_prior_calls
     Dir.mktmpdir do |dir|
       counter = File.join(dir, 'calls')
-      result = run_list('probe_counted', entities: %w[a bad a], arguments: JSON.generate(counter: counter))
+      result = run_list('probe_counted', entities: %w[a bad a], property_arguments: JSON.generate(counter: counter))
       assert_equal 'partial', result[:status]
       assert_equal %w[a bad a], File.readlines(counter, chomp: true)
     end

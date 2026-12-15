@@ -78,16 +78,39 @@ class TestSemanticsListEntities < Test::Unit::TestCase
     assert props.key?('job'), 'EntityWorkflow entity is missing the framework :job property'
   end
 
-  def test_source_reports_ownership_boundary
+  def test_inline_entity_and_property_source_locations
     probe = Semantics.job(:list_entities).clean.run
                    .find { |record| record[:entity] == @probe_name }
-    # The probe module is not defined by a checkout file; source must say so
-    # instead of inventing one.
-    assert_nil probe[:source], "inline probe reported a checkout source: #{probe[:source].inspect}"
+    assert_equal File.expand_path(__FILE__), File.expand_path(probe[:source][:definition])
+    assert_kind_of Integer, probe[:source][:definition_line]
+    prop = probe[:properties].find { |record| record[:property] == 'probe_single' }
+    assert_equal 'declaration', prop[:source_kind]
+    assert_equal File.expand_path(__FILE__), File.expand_path(prop[:source])
+    assert_match(/property :probe_single/, File.readlines(File.expand_path(prop[:source]))[prop[:source_line] - 1])
+  end
 
-    framework = Semantics.job(:list_entities).clean.run
-                      .find { |record| record[:entity] == 'AssociationItem' }
-    assert_nil framework[:source], 'framework entity must not claim checkout ownership'
+  def test_property_source_tracks_redefinition_outside_draft_layout
+    require 'tempfile'
+    mod = Module.new { extend Entity }
+    Tempfile.create(['property-source', '.rb']) do |file|
+      file.write("property(:demo) { 1 }\nproperty(:demo) { 2 }\n")
+      file.flush
+      mod.module_eval(File.read(file.path), file.path, 1)
+      source = Semantics::EntityQuery.property_source_metadata(mod, :demo, nil)
+      assert_equal 'declaration', source[:source_kind]
+      assert_equal file.path, File.expand_path(source[:source])
+      assert_equal 2, source[:source_line]
+      assert_equal 2, mod.setup('x').demo
+    end
+  end
+
+  def test_missing_source_does_not_invent_declaration
+    mod = Module.new { extend Entity }
+    mod.module_eval('property(:demo) { 1 }', '(eval)', 1)
+    source = Semantics::EntityQuery.property_source_metadata(mod, :demo, nil)
+    assert_nil source[:source]
+    assert_nil source[:source_line]
+    assert_nil source[:source_kind]
   end
 
   def test_resolve_property_rejects_unknowns

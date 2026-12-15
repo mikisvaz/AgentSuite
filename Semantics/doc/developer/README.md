@@ -89,3 +89,16 @@ ruby -Itest -Ilib test/Semantics/tasks/test_consumer.rb
 ```
 
 The consumer fixture loads a foreign project from its working directory, follows an entity ID, requests a job path through Scout-AI, and reads the selected value and digest in a second Ruby process.
+
+## Named scientific collections
+
+`collections.rb` is the thin application boundary over `Entity::List` in
+scout-gear. `tasks/collections.rb` declares live exported discovery/naming
+wrappers plus a private persisted computation task. Names resolve inside the
+current project only. Shared `LLM::Sandbox` authorization checks all
+model-provided sources and destinations. Native job inputs carry source byte
+identities; the canonical TSV/JSON is written under `job.files_dir`. Publication
+copies it exclusively to the named location. Do not cache mutations as normal
+exported jobs or put authorization in the gear scientific library. Native
+property code remains trusted project Ruby. No arbitrary expression evaluation
+is introduced. See `doc/user/Collections.md` for current limits.

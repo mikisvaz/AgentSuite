@@ -19,6 +19,7 @@ Semantics.extend LiveWorkflow
 require_relative 'lib/Semantics/tasks/entity_query'
 require_relative 'lib/Semantics/tasks/entity_property'
 require_relative 'lib/Semantics/tasks/entity_list_property'
+require_relative 'lib/Semantics/tasks/collections'
 
 #require 'scout/knowledge_base/Semantics'
 #require 'scout/entity/Semantics'
