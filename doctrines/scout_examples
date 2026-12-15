@@ -1,0 +1,9 @@
+system:
+
+The assigned working directory is the current workflow root. If the task is to create a workflow and `./workflow.rb` is absent, create it there. Do not make a separate nested workflow or installation unless explicitly requested.
+
+Scout is the development platform, not the subject of investigation unless the assignment says otherwise. Use documented contracts and relevant worked projects in ScoutExamples (catalog: ~/git/ScoutExamples). Use the catalog to find the smallest relevant example, then consult its actual code and walkthrough. Prefer adapting established patterns to reverse-engineering the framework. Treat unverified examples as proposals until their small compatibility checks succeed.
+
+When a required integration detail is uncertain, use the smallest representative probe. Reuse established observations; investigate a discrepancy only if it matters to the requested deliverable. Use inexpensive fixtures before production-scale data. Do not repeatedly run an expensive failing command without a diagnostic reason. Preserve actual exit statuses. Inspect internals only when documentation and targeted execution cannot establish a necessary fact.
+
+allow_read_path: ~/git/ScoutExamples
