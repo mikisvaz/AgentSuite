@@ -102,7 +102,13 @@ class TestEvidenceTasksExported < Test::Unit::TestCase
     attach([item.merge('replace' => true)], 3)
 
     old = run_task(:evidence_read, first.fetch('evidence_read'))
-    assert_equal first.fetch('link'), old.fetch('link')
+    view = File.join(@root, 'questions', @id, 'evidence', key)
+    assert_equal "[#{key}](#{view})", first.fetch('link')
+    assert_equal "[#{key}](#{old.fetch('retained_location')})", old.fetch('link')
+    assert_equal "[#{key}](../../questions/#{@id}/store/objects/#{old.fetch('retained_digest')})", old.fetch('readme_link')
+    assert_equal "New evidence\n", File.binread(view)
+    assert_equal first.fetch('link'), read_evidence(key).fetch('link')
+    assert_equal first.fetch('historical_citation'), old.fetch('historical_citation')
     assert_equal original, old['content']
     assert_equal original, File.binread(old.fetch('retained_location'))
     assert_equal old['retained_location'], first['retained_location']
@@ -126,6 +132,10 @@ class TestEvidenceTasksExported < Test::Unit::TestCase
     src = File.join(@sources, 'reference.md')
     item = attach([{ 'source' => src, 'slot' => 'data', 'mode' => 'reference' }])['items'].first
     assert_match(/mode: reference/, File.read(item.fetch('retained_location')))
+    view = File.join(@root, 'questions', @id, 'evidence/data/reference.md')
+    assert_equal "[data/reference.md](#{view})", item.fetch('link')
+    assert_equal File.binread(item.fetch('retained_location')), File.binread(view)
+    assert_equal item.fetch('link'), read_evidence('data/reference.md').fetch('link')
     File.unlink(src)
     File.symlink('/proc/1/environ', src)
     read = run_task(:evidence_read, item.fetch('evidence_read'))
@@ -264,14 +274,31 @@ class TestEvidenceTasksExported < Test::Unit::TestCase
     out = attach([{ 'source' => tsv, 'slot' => 'data', 'mode' => 'copy' }])
     assert out['items'].first['sha256']
 
-    # An ungranted location: /bulk/mvazque2/git/AgentSuite/ScoutCoder is
-    # outside every grant of this process (Research and Reader only).
-    e = assert_raise(ParameterException) do
-      attach([{ 'source' => '/bulk/mvazque2/git/AgentSuite/ScoutCoder/workflow.rb',
-                'slot' => 'data', 'mode' => 'copy' }])
+    # Use a synthetic file outside the default tmp grants. The checkout
+    # is not necessarily denied: the sandbox also authorizes ENV['PWD'].
+    require 'tempfile'
+    Tempfile.create(['research-denied-', '.tsv'], Dir.home) do |file|
+      file.write("synthetic evidence\n")
+      file.flush
+      decision = DossierFixtures.in_project(@project) do
+        LLM::Sandbox.authorize_path(file.path, root: Dir.pwd,
+                                    writable_paths: LLM::Sandbox.writable_grants(scope: 'Research'),
+                                    read_paths: LLM::Sandbox.readable_grants(scope: 'Research'),
+                                    mode: :read)
+      end
+      skip 'Synthetic HOME fixture is authorized by this process; cannot test denial there' if decision.allowed
+      assert_equal :outside_grants, decision.reason
+
+      # Use the revision returned by the successful attachment, so a
+      # revision conflict cannot mask an authorization regression.
+      e = assert_raise(ParameterException) do
+        attach([{ 'source' => file.path, 'slot' => 'data', 'mode' => 'copy' }],
+               out.fetch('revision'))
+      end
+      assert_match(/outside the granted paths/, e.message)
+      assert_match(/not a permission grant/, e.message)
+      assert_equal out.fetch('revision'), run_task(:dossier_read, @p.merge('id' => @id))['current_revision']
     end
-    assert_match(/outside the granted paths/, e.message)
-    assert_match(/not a permission grant/, e.message)
   end
 
   def test_symlink_escape_rejected

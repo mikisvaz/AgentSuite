@@ -181,9 +181,11 @@ source is still checked against the process's sandbox read grants
 
 The default item contains `attachment`, `digest_prefix`, `retained_kind`,
 `readme_link` and revision-pinned `evidence_read` arguments. Paste
-`readme_link` in any dossier README in this store. It targets the immutable
-retained copy or reference pointer and remains valid if the project moves.
-Use the full receipt’s absolute `link` when citing from a supplement or other document.
+`readme_link` in any dossier README in this store. It targets the named
+current evidence view (copy or reference pointer) and remains valid if the
+project moves. Use the full receipt’s absolute `link` from a supplement or
+other document. Explicit replacement changes the current view; prefer a new
+attachment name for corrected evidence already cited.
 
 Full output (`compact: false`, `attach.json`): `{id, type, revision, changed, items:
 [{attachment, id, revision, slot, name, mode, source, sha256, size,
@@ -192,12 +194,13 @@ attached_at, caption?, retained_location, link, citation, evidence_read: {id, re
 The retained location points to the immutable copy or reference-pointer object. Pass the returned `evidence_read` arguments unchanged to read this revision.
 
 Cite from authored text with the fields the full attach result already
-returns — no extra call needed: the Markdown `link` is the canonical
-citation link (copy it verbatim into the document; the checker resolves
-it), `historical_citation` (`Q-001@2:data/tbl.tsv`) is the compact
-durable identifier, and `evidence_read` reopens the same revision later.
+returns — no extra call needed: the Markdown `link` navigates the current
+attachment (the checker resolves it), `historical_citation`
+(`Q-001@2:data/tbl.tsv`) is the compact durable identifier, and
+`evidence_read` reopens the same revision later. A full read of an older
+revision returns links to the pinned object instead of the current view.
 `evidence_read` is for revisiting already-registered evidence, not a
-prerequisite for citing it.
+prerequisite for citing it. Existing object-store links remain valid.
 
 Mode semantics: `copy` retains exact bytes in the dossier store (digest
 from retained bytes); `reference` retains the source identity plus the

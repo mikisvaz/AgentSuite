@@ -214,7 +214,7 @@ module Research
       'attached_at' => attached_at,
       'caption' => prepared['caption'],
       'retained_location' => retained,
-      'link' => "[#{key}](#{retained})",
+      'link' => EvidenceIdentity.markdown_link(key, File.join(Layout.evidence_dir(dir), key)),
       'citation' => "#{result['record']}##{prepared['digest']}",
       'verified' => {
         'digest' => prepared['digest'],

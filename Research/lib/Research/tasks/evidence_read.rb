@@ -84,6 +84,8 @@ module Research
     dir = cur['dir']
     mode = entry['mode'] || 'copy'
     retained = Layout.object_path(dir, Store.attachment_view_digest(entry))
+    historical = effective != cur['revision']
+    link_path = historical ? retained : File.join(Layout.evidence_dir(dir), attachment)
     meta = {
       'id' => id,
       'type' => type,
@@ -100,10 +102,11 @@ module Research
       'attached_at' => entry['attached_at'],
       'attach_mode' => entry['attach_mode'] || mode,
       'retained_location' => retained,
-      'link' => "[#{attachment}](#{retained})"
+      'link' => EvidenceIdentity.markdown_link(attachment, link_path)
     }
     prefixes = EvidenceIdentity.prefixes(atts.values.map { |a| EvidenceIdentity.digest(a) })
-    meta.merge!(EvidenceIdentity.describe(id, type, effective, attachment, entry, prefixes))
+    meta.merge!(EvidenceIdentity.describe(id, type, effective, attachment, entry, prefixes,
+                                          historical: historical))
     entry.each { |k, v| meta[k] = v if k.to_s.start_with?('declared_') }
 
     if mode == 'reference'

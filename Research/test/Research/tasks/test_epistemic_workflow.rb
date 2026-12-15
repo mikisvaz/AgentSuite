@@ -30,7 +30,7 @@ class TestEpistemicWorkflow < Test::Unit::TestCase
     assert_equal "aaa\r\ndone\r\ntail", dispatch(:dossier_read, id: id)['content']
   end
 
-  def test_default_attach_receipt_cites_the_pinned_object_from_the_dossier
+  def test_default_attach_receipt_cites_the_named_view_from_the_dossier
     q = dispatch(:dossier_create, type: 'question', title: 'Q')['id']
     path = File.join(@project, 'table.tsv')
     File.write(path, "value\n")
@@ -40,8 +40,26 @@ class TestEpistemicWorkflow < Test::Unit::TestCase
     full = dispatch(:evidence_read, **receipt.fetch('evidence_read'))
     assert_equal full.fetch('readme_link'), receipt.fetch('readme_link')
     target = receipt['readme_link'][/\]\(([^)]+)\)\z/, 1]
-    assert_equal full['retained_location'], File.expand_path(target, File.join(@project, 'research/questions', q))
+    view = File.join(@project, 'research/questions', q, 'evidence/tables/table.tsv')
+    assert_equal "[tables/table.tsv](../../questions/#{q}/evidence/tables/table.tsv)", receipt.fetch('readme_link')
+    assert_equal view, File.expand_path(target, File.join(@project, 'research/questions', q))
+    assert_equal File.binread(full.fetch('retained_location')), File.binread(view)
+    refute receipt.fetch('readme_link').include?('store/objects')
     claim = dispatch(:dossier_create, type: 'claim', title: 'Finding', content: receipt['readme_link'])
+    checked = dispatch(:dossier_check, id: claim.fetch('id'))['dossiers'].first
+    assert_equal 1, checked['links']['checked']
+    assert_equal 'ok', checked['status']
+  end
+
+  def test_named_evidence_link_with_spaces_is_checkable
+    q = dispatch(:dossier_create, type: 'question', title: 'Q')['id']
+    path = File.join(@project, 'result table.tsv')
+    File.write(path, "value\n")
+    receipt = dispatch(:evidence_attach, id: q, expected_revision: 1,
+                       items: [{ source: path, slot: 'tables' }].to_json)['items'].first
+    link = "[tables/result table.tsv](<../../questions/#{q}/evidence/tables/result table.tsv>)"
+    assert_equal link, receipt.fetch('readme_link')
+    claim = dispatch(:dossier_create, type: 'claim', title: 'Finding', content: link)
     checked = dispatch(:dossier_check, id: claim.fetch('id'))['dossiers'].first
     assert_equal 1, checked['links']['checked']
     assert_equal 'ok', checked['status']

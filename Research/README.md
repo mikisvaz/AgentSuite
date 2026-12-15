@@ -149,10 +149,13 @@ Pass `compact: false` for full provenance, including the absolute `link`.
 
 For example, evaluate an entity property with `return_path` and pass the
 returned file path directly as `source` with `slot: "results"` and
-`mode: "copy"`. Use `readme_link` in any dossier README in this store. To
-inspect the same evidence later, pass the item's `evidence_read` object
-unchanged to the Research task of that name. The receipt still selects
-the original revision after another attachment replaces that key.
+`mode: "copy"`. Use `readme_link` in any dossier README in this store; it
+navigates the current named evidence view. Prefer new attachment names for
+corrected results. To inspect the exact evidence later, pass the item's
+`evidence_read` object unchanged to the Research task of that name. The
+receipt still selects the original revision after replacement; full reads
+of older revisions link to the original object. Use `historical_citation`
+from the full receipt when the exact revision matters.
 
 ## evidence_read
 Read one evidence attachment: its metadata, integrity state and text.

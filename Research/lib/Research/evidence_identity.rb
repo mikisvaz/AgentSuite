@@ -50,16 +50,26 @@ module Research
       end
     end
 
-    def describe(id, type, revision, key, entry, prefixes)
+    # Attachment names may contain spaces; use Markdown's bracketed destination.
+    def markdown_link(key, path)
+      target = path.match?(/\s/) ? "<#{path}>" : path
+      "[#{key}](#{target})"
+    end
+
+    def describe(id, type, revision, key, entry, prefixes, historical: false)
       source_digest = digest(entry)
       retained_digest = Store.attachment_view_digest(entry)
       object_path = File.join(Layout::TYPE_DIRS.fetch(type), id, Layout::STORE, Layout::OBJECTS, retained_digest)
+      evidence_path = File.join(Layout::TYPE_DIRS.fetch(type), id, Layout::EVIDENCE, key)
+      # Ordinary citations navigate the current view; old revisions must not
+      # silently link to a replacement. Keep the pinned locator in both cases.
+      link_path = historical ? object_path : evidence_path
       { 'digest_prefix' => prefixes.fetch(source_digest),
         'evidence_digest' => "sha256:#{source_digest}",
         'historical_citation' => "#{id}@#{revision}:#{key}",
         'retained_digest' => retained_digest,
         'retained_kind' => entry.is_a?(Hash) && entry['mode'] == 'reference' ? 'reference_pointer' : 'copy',
-        'readme_link' => "[#{key}](../../#{object_path})",
+        'readme_link' => markdown_link(key, "../../#{link_path}"),
         'project_locator' => File.join('research', object_path),
         'evidence_read' => { 'id' => id, 'revision' => revision, 'attachment' => key } }
     end
