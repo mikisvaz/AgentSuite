@@ -18,6 +18,13 @@ module Workspace
       raise ParameterException, "Not a regular file: #{file}" unless File.file?(file)
       raise ParameterException, 'precise_edit requires uncompressed text; decompress or use a script' if Open.compressed?(file)
       original = File.binread(file)
+      edits_json = if edits && !edits.to_s.empty?
+                     begin
+                       JSON.parse(edits)
+                     rescue
+                       raise ParameterException, "Error parsing edits"
+                     end
+                   end
       begin
         if edits && !edits.to_s.empty?
           # operation, selector and replacement all default to nil, so any
@@ -26,7 +33,7 @@ module Workspace
           # shared default of 1 and cannot signal intent.
           conflicting = {operation: operation, selector: selector, replacement: replacement}.select { |_name, value| value && !value.to_s.empty? }
           raise ArgumentError, "Use edits or single-edit inputs, not both (got edits together with: #{conflicting.keys.join(', ')})" unless conflicting.empty?
-          updated, result = ScoutTextEdit.apply_batch(original, edits: JSON.parse(edits), expected_hash: expected_hash)
+          updated, result = ScoutTextEdit.apply_batch(original, edits: edits_json, expected_hash: expected_hash)
         else
           # Omitted operation means the historical default, replace.
           operation = 'replace' if operation.nil? || operation.to_s.empty?

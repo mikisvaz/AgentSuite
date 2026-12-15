@@ -113,7 +113,7 @@ class TestCorrectiveContract < Test::Unit::TestCase
   def test_required_sandbox_never_runs_on_host_when_launcher_disabled
     with_workspace do |dir|
       ENV['WORKSPACE_EXECUTION_POLICY'] = 'required'
-      result = call(:bash, cmd: 'touch forbidden-host-effect')
+      result = call(:bash, command: 'touch forbidden-host-effect')
       assert_equal(-1, result[:exit_status])
       assert_equal 'not_started', result[:execution_mode]
       assert_equal 'sandbox_setup', result[:failure_kind].to_s

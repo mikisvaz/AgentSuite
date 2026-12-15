@@ -8,7 +8,7 @@ Workspace handles ordinary files, command execution and Scout TSV tables. The wo
 | --- | --- |
 | Inspect a directory or file | Call `list_directory_page` with `directory` (default immediate children, 100 entries), then pass a returned file path to `read`. |
 | Create or edit text | Use `write` for complete contents, `precise_edit` for an exact selector with a known match count, or `patch` for a multi-hunk diff. ScoutCoder manages registered development resources through its Path kinds. |
-| Run a command or script | Pass a command as `cmd` to `bash`, or pass `code` or a script `file` to `python`, `ruby` or `r`. Inspect `exit_status`, `stdout`/`stderr`, and `failure_kind` when a failure is classified. |
+| Run a command or script | Pass a command as `command` to `bash`, or pass `code` or a script `file` to `python`, `ruby` or `r`. Inspect `exit_status`, `stdout`/`stderr`, and `failure_kind` when a failure is classified. |
 | Inspect or query a table | Call `tsv_info` with just `file` to inspect its fields. Use `tsv_read` to normalize a source or `tsv_query` to retrieve exact keys. |
 | Diagnose a rejected path | Call `sandbox_paths` with `path:` set to the rejected path in the affected context: it reports read/write authorization, the covering grant and, for commands, the planned mount destination and mode. The default lean summary and the paged `detail:` inventories are for broader inspection. |
 

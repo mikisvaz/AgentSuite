@@ -19,7 +19,7 @@ class TestExec < Test::Unit::TestCase
     # return the raw Step; exec_type: 'exec' forces the same decoded result
     # the exported tool surface produces, without changing exports.
     LLM.call_workflow(Workspace, :bash,
-                      { 'cmd' => cmd, 'timeout' => 20, 'exec_type' => 'exec' }.merge(extra))
+                      { 'command' => cmd, 'timeout' => 20, 'exec_type' => 'exec' }.merge(extra))
   end
 
   def in_host_fallback

@@ -120,7 +120,7 @@ Directory deletion is recursive. The task rejects the expanded workflow root as 
 ## bash
 Run a Bash command and return stdout, stderr and exit status.
 
-Supply `cmd` and optionally a timeout in seconds. With bwrap active the child starts in the workflow root. An ordinary nonzero exit returns the real exit code; the result also reports `execution_mode` (`bwrap`, `host_fallback`, `host`, or `not_started`) and, when a run is classified as failed, an additive `failure_kind` of `timeout`, `signal`, `launch`, `sandbox_setup` or `runner_exception`. Small child stderr is returned verbatim, even when empty, and stdout is preserved independently. Oversized streams are condensed in order with markers included in the budget, and the complete stream is spooled to `stderr_full`/`stdout_full` files under the step's files directory, readable with `read`.
+Supply `command` and optionally a timeout in seconds. With bwrap active the child starts in the workflow root. An ordinary nonzero exit returns the real exit code; the result also reports `execution_mode` (`bwrap`, `host_fallback`, `host`, or `not_started`) and, when a run is classified as failed, an additive `failure_kind` of `timeout`, `signal`, `launch`, `sandbox_setup` or `runner_exception`. Small child stderr is returned verbatim, even when empty, and stdout is preserved independently. Oversized streams are condensed in order with markers included in the budget, and the complete stream is spooled to `stderr_full`/`stdout_full` files under the step's files directory, readable with `read`.
 
 ## python
 Run Python source or a script and return stdout, stderr and exit status.

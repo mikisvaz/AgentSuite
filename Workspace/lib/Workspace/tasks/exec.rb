@@ -1058,12 +1058,12 @@ module Workspace
   # Task definitions
   # ===========================================================================
 
-  input :cmd, :string, 'Bash command to run', nil, required: true
+  input :command, :string, 'Bash command to run', nil, required: true
   input :timeout, :integer, 'Timeout in seconds', nil
   extension :json
-  task 'bash' => :text do |cmd,timeout|
-    Log.medium "Bash\n" + cmd
-    cmd_json :bash, cmd, timeout: timeout
+  task 'bash' => :text do |command,timeout|
+    Log.medium "Bash\n" + command
+    cmd_json :bash, command, timeout: timeout
   rescue ParameterException, SandboxAccessViolation
     raise
   rescue StandardError, LoadError => e
