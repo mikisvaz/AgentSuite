@@ -2,6 +2,15 @@
 
 Start in the project checkout that owns the entities. Load Semantics and call `list_entities` in the process that will evaluate the properties. A fresh consumer process must load the project workflow and its entity definitions. Use the reported `constant` as `entity_type` when passing a type between agents. A unique short CamelCase name or snake_case alias also works. An ambiguous alias produces an error listing the qualified alternatives.
 
+For a scientific investigation start by discovering the registered vocabulary
+with `list_entities` and the table schema with `tsv_info`. Use named lists and
+maps to compose scientific results without retrieving and transcribing their
+members. A property may expose an explicit scientific description registered
+by the entity's developer with `describe_property :name, "Scientific meaning"`.
+Descriptions are documentation, not inferred dependencies. Inspect source
+when the scientific contract is insufficient, rather than routinely exploring
+framework internals. See [TSV tools](TSV.md) and [Entity collections](Collections.md).
+
 Discovery reports property names, dispatch modes, persistence flags and Ruby parameter signatures. `source.definition` and `source.definition_line` identify the loaded entity constant, including inline definitions in `workflow.rb`. With the scout-gear declaration-location registry, each property reports `source`, `source_line` and `source_kind: declaration` for its registered block (the original task body for `property_task` and its generated accessors). For other generated properties this may be the generating framework code, not an underlying scientific task. On older gear versions, or if the declaration file cannot be located, a matching draft is reported as `source_kind: draft_hint` with no line; otherwise the property source is null. Paths within the working project are relative to it; other paths are absolute. These are navigation metadata, not permission grants or evidence of any particular data dependency.
 
 ## Evaluate a property

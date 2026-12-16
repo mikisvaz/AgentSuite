@@ -89,11 +89,14 @@ module Semantics
           formats: Entity.formats.select { |_, type| type == mod }.keys.map(&:to_s).sort,
           annotations: mod.annotations.map(&:to_s),
           properties: props.keys.sort_by{|k| k.to_s }.collect do |prop|
-            { property: prop.to_s,
+            record = { property: prop.to_s,
               **property_source_metadata(mod, prop, source),
               dispatch: effective_dispatch(mod, prop),
               persisted: !!(mod.respond_to?(:persisted?) && mod.persisted?(prop)),
               parameters: (props[prop] || []).collect { |kind, pname| { kind: kind.to_s, name: pname.to_s } } }
+            description = mod.property_descriptions[prop] if mod.respond_to?(:property_descriptions)
+            record[:description] = description if description && !description.empty?
+            record
           end,
           source: source }
       end

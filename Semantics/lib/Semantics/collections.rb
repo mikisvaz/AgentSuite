@@ -2,6 +2,7 @@ require 'scout/entity/list'
 require 'json'
 require 'digest'
 require 'fileutils'
+require_relative '../../../lib/agent_suite/file_mutation'
 
 module Semantics
   # Tool-facing adapter. The scientific object/algorithms live in scout-gear;
@@ -42,6 +43,7 @@ module Semantics
     end
 
     def named_path(name, kind = 'list', mode = :read)
+      raise ParameterException, 'Collection kind must be list or map' unless %w[list map].include?(kind)
       # No path-map fallback or arbitrary writable external namespace. A name
       # always addresses this project's own collection. Reject symlink aliases.
       path = Entity::List.path(File.join(root, 'var', "entity_#{kind}"), name)
@@ -61,9 +63,20 @@ module Semantics
       {'path' => path, 'sha256' => Digest::SHA256.file(path).hexdigest}
     end
 
-    def list_source(name)
-      ref = source(named_path(name))
+    def qualified_type!(name)
       type, = Entity::List.address!(name)
+      begin
+        Entity::List.entity_module(type)
+      rescue ParameterException
+        known = EntityQuery.entity_modules.map(&:name).sort
+        raise ParameterException, "Unknown registered entity type #{type.inspect}. Registered types: #{known.join(', ')}. Use list_entities; names are QualifiedEntityType/name."
+      end
+      type
+    end
+
+    def list_source(name)
+      type = qualified_type!(name)
+      ref = source(named_path(name))
       list = Entity::List.new(ref['path'])
       raise ParameterException, 'Name does not match stored entity type' unless type == list.entity_type
       ref
@@ -80,19 +93,19 @@ module Semantics
       Entity::List.new(ref['path']).info(offset: offset, limit: limit).merge('name' => name, 'path' => present(ref['path']))
     end
 
-    def catalog(prefix, offset, limit)
+    def catalog(prefix, offset, limit, kind = 'list')
       unless Integer === offset && offset >= 0 && Integer === limit && (1..200).include?(limit)
         raise ParameterException, 'offset must be nonnegative and limit between 1 and 200'
       end
-      base = File.join(root, 'var', 'entity_list')
+      base = File.join(root, 'var', "entity_#{kind}")
       # Check the directory itself before globbing; do not enumerate a symlinked external store.
-      named_path('CollectionProbe/catalog-check')
+      named_path('CollectionProbe/catalog-check', kind)
       return {names: [], count: 0, next_offset: nil} unless File.directory?(base)
       names = Dir.glob(File.join(base, '**', '*.tsv')).filter_map do |path|
         name = path.delete_prefix(base + '/').delete_suffix('.tsv')
         next unless optional(prefix) || name.start_with?(prefix)
         begin
-          named_path(name)
+          named_path(name, kind)
           name if File.file?(path)
         rescue ParameterException
           nil
@@ -102,20 +115,21 @@ module Semantics
        next_offset: (offset + limit < names.size ? offset + limit : nil)}
     end
 
-    def create(name, entities, file, field, where, source_type, format, entity_options)
-      type, = Entity::List.address!(name)
+    def create(name, entities, file, field, where, source_type, format, entity_options, map = nil)
+      type = qualified_type!(name)
       options = json(entity_options, Hash)
       predicates = json(where, Array)
       # nil means omitted; [] is an intentionally empty scientific set.
-      if !entities.nil? && !optional(file)
-        raise ParameterException, 'Choose entities or file, not both'
-      elsif !optional(file)
-        spec = {'operation' => 'extract', 'type' => type, 'source' => source(file),
+      sources = [!entities.nil?, !optional(file), !optional(map)].count(true)
+      raise ParameterException, 'Choose exactly one of entities, file or map' unless sources == 1
+      if !optional(file) || !optional(map)
+        ref = optional(map) ? source(file) : map_source(map)
+        spec = {'operation' => 'extract', 'type' => type, 'source' => ref,
                 'field' => (optional(field) ? ':key' : field), 'where' => predicates,
                 'source_type' => (optional(source_type) ? nil : source_type), 'format' => (optional(format) ? nil : format), 'annotations' => options}
       else
-        raise ParameterException, 'Supply entities (an array, possibly empty) or file' unless Array === entities
-        raise ParameterException, 'TSV options require file' if !optional(field) || predicates.any? || !optional(source_type)
+        raise ParameterException, 'entities must be an array, possibly empty' unless Array === entities
+        raise ParameterException, 'TSV options require file or map' if !optional(field) || predicates.any? || !optional(source_type)
         spec = {'operation' => 'create', 'type' => type, 'entities' => entities,
                 'format' => (optional(format) ? nil : format), 'annotations' => options}
       end
@@ -146,7 +160,7 @@ module Semantics
     end
 
     def property_list(name, entity_type, entity, list, property, arguments, format, entity_options, recompute)
-      type, = Entity::List.address!(name)
+      type = qualified_type!(name)
       spec = property_spec(entity_type, entity, list, property, arguments).merge(
         'operation' => 'property_list', 'type' => type, 'format' => (optional(format) ? nil : format),
         'annotations' => json(entity_options, Hash))
@@ -178,7 +192,11 @@ module Semantics
       job.clean if recompute && job.done?
       job.produce
       job.join
-      raise ScoutException, 'Collection computation did not complete' unless job.done? && !job.error?
+      unless job.done? && !job.error?
+        error = job.exception
+        raise error if Exception === error
+        raise ScoutException, "Collection computation did not complete: #{error || job.short_path}"
+      end
       Chat.allow_read_job(job)
       response = JSON.parse(File.read(job.path.to_s))
       path = job.file(response.fetch('file')).to_s
@@ -190,19 +208,23 @@ module Semantics
     end
 
     def publish(spec, name, kind, recompute: false)
-      type, = Entity::List.address!(name)
-      Entity::List.entity_module(type)
+      type = qualified_type!(name)
       target = named_path(name, kind, :write)
       if File.exist?(target)
-        raise ParameterException, "Collection #{name} already exists; choose a fresh name"
+        raise ParameterException, "Collection #{name} already exists; choose a fresh name or use entity_collection_manage to replace it explicitly"
       end
       path, receipt = produce(spec, recompute: recompute)
-      if kind == 'list'
-        object = Entity::List.new(path)
-        raise ParameterException, 'Output type does not match name' unless object.entity_type == type
+      identity = kind == 'list' ? Entity::List.new(path).metadata : Entity::List.tsv_identity(path, kind: :map)
+      raise ParameterException, 'Output type does not match name' unless identity && identity['entity_type'] == type
+      AgentSuiteFileMutation.synchronize do
+        target = named_path(name, kind, :write) # recheck immediately before publication
+        refs = %w[source left right list].filter_map { |key| spec[key] }
+        refs.each { |ref| checked_source(ref) }
+        Entity::List.publish(target) do |candidate|
+          FileUtils.copy_file(path, candidate)
+          refs.each { |ref| checked_source(ref) }
+        end
       end
-      named_path(name, kind, :write) # recheck immediately before publication
-      Entity::List.publish(target) { |candidate| FileUtils.copy_file(path, candidate) }
       receipt.merge('name' => name, 'path' => present(target))
     end
 
@@ -231,6 +253,8 @@ module Semantics
         list = materialize_result_list(target, value, spec)
       when 'evaluate', 'map'
         response = evaluate_property(job, spec)
+      when 'restrict'
+        response = compute_restriction(job, spec)
       else
         raise ParameterException, "Unknown collection operation #{operation.inspect}"
       end
@@ -345,6 +369,11 @@ module Semantics
           File.write(candidate, JSON.generate(result))
         end
         receipt = {'kind' => 'property_result', 'mode' => mode, 'count' => list.count, 'file' => filename}
+        if mode == 'collection' && Array === value && result['result_entity_type']
+          receipt['result_entity_type'] = result['result_entity_type']
+          receipt['result_count'] = value.size
+          receipt['retain_hint'] = 'Use entity_property_list with the same list and property to retain this collection under a new name.'
+        end
         if mode == 'collection' && JSON.generate(result).bytesize <= 2000
           receipt['result'] = result['result']
         elsif mode == 'members'
