@@ -2,7 +2,7 @@
 
 Read the [operational contract](OperationalContract.md) for the preferred tool surface and migration details.
 
-Workspace handles ordinary files, command execution and Scout TSV tables. The workflow root and Scout-AI's read/write grants are available to the file tools. Additional read grants let you inspect inputs outside the project. The same grants feed the bwrap mounts used for commands.
+Workspace handles ordinary files and command execution. Scout TSV operations are implemented in Semantics; the old Workspace `tsv_*` registrations remain as compatibility adapters. Prefer exposing the Semantics tasks in new scientific agents. The workflow root and Scout-AI's read/write grants are available to the file tools. Additional read grants let you inspect inputs outside the project. The same grants feed the bwrap mounts used for commands.
 
 | What you need | First call |
 | --- | --- |
