@@ -22,7 +22,7 @@ module Semantics
   input :entities, :array, 'Small array of identifiers; omit when using file or map', nil, nofile: true
   input :file, :string, 'Native header-marked TSV path; omit when using entities or map', nil, nofile: true
   input :identifier_field, :string, 'Column CONTAINING IDENTIFIERS to retain; defaults to :key. To select by a score use where, not this argument.', nil, nofile: true
-  input :where, :json, 'AND predicates, e.g. [{"field":"Score","op":"gt","value":0}]. Use singular value (scalar). present/missing omit value; gt/ge/lt/le number; eq/ne string. Missing is not zero. Scalar tables only.', nil, nofile: true
+  input :where, :json, 'AND predicates, e.g. [{"field":"Score","op":"gt","value":0}]. Use singular value (scalar). present/missing omit value; eq/ne/gt/ge/lt/le: finite JSON number for numeric comparison, nonempty string for exact equality or lexical ordering. Use 0, not "0", for numeric zero. Missing never matches a comparison. Scalar tables only.', nil, nofile: true
   input :source_type, :select, 'Override TSV physical type only if necessary', nil, select_options: %w[single list flat double]
   input :format, :string, 'Identifier format; default is the source field or entity type', nil, nofile: true
   input :entity_options, :json, 'Object of declared collection-wide annotations (e.g. namespace)', nil, nofile: true

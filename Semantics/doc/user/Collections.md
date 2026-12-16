@@ -56,8 +56,19 @@ Optional `entity_options` carries declared annotations. A typed source map or
 list retains its key identity and rejects conflicting overrides.
 
 `where` is a JSON array of AND predicates. `present` and `missing` take no
-value; `gt/ge/lt/le` take a finite numeric value; `eq/ne` take a nonempty string.
-Missing is never zero. Filters currently support scalar `list`/`single` TSVs
+value. For every comparison (`eq`, `ne`, `gt`, `ge`, `lt`, `le`), a finite
+JSON number requests numeric comparison, while a nonempty JSON string
+requests exact textual equality/inequality or lexical ordering. For example,
+`{"field":"DMSO","op":"eq","value":0}` matches measured zeros serialized as
+`0`, `0.0` or `-0.0`, whereas `"value":"0"` matches only the text `0`.
+`gt` with `2` matches `10`, while `gt` with `"2"` does not. Numeric cells
+are converted using Scout's existing finite floating-point conversion;
+invalid numeric cells raise a parameter error. Missing never satisfies a
+comparison, including `ne`.
+
+**Compatibility:** quoted numeric thresholds in ordering predicates now
+request lexical ordering. Use JSON numbers for numeric ordering.
+Filters currently support scalar `list`/`single` TSVs
 only. Multi-valued `double` fields may be extracted without filters. A scan
 extracts observed identifiers from physical records, not last-wins materialized
 scalar rows. For ambiguous header shapes normalize with existing TSV tools.

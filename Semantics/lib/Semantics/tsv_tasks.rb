@@ -13,7 +13,7 @@ module SemanticsTSV
     # persists whatever the task returns), so the page itself is bounded; a
     # caller that needs the whole table supplies an explicit page_size.
     DEFAULT_SORT_PAGE = 500
-    # Upper bound on the number of keys a single tsv_query call materializes,
+    # Upper bound on the number of keys a single tsv_lookup call materializes,
     # so a single tool call cannot ingest an unbounded amount of a table.
     QUERY_KEY_LIMIT = 5000
     # The string a caller can use to address the key column even when a value
@@ -80,7 +80,7 @@ module SemanticsTSV
     end
 
     # ---------------------------------------------------------------
-    # Shared field resolver (tsv_query / tsv_sort / anywhere a column
+    # Shared field resolver (tsv_lookup / tsv_sort / anywhere a column
     # name must become :key or a value-field index).
     #
     # Accepted spellings:
@@ -454,9 +454,8 @@ module SemanticsTSV
 
   end
 
-  # Register exactly the same task contracts in Semantics and, during the
-  # transition, Workspace. The receiving workflow supplies its own normalize
-  # helper (its own sandbox scope). Neither workflow depends on the other.
+  # Register native table operations in Semantics only. The workflow supplies
+  # its normalize helper and sandbox authorization.
   def self.install(workflow)
     workflow.module_eval(&TASKS)
   end
@@ -516,6 +515,7 @@ module SemanticsTSV
   end
   export :tsv_info
 
+  desc 'Normalize, project or subset a TSV/CSV source and return a native Scout TSV product. Missing requested keys are omitted; use tsv_lookup only for explicit lookup diagnostics. Omitted or empty keys mean all.'
   input :file, :file, 'TSV or CSV source (never modified)', nil, required: true
   input :keys, :array, 'Exact keys to retain, empty means all', []
   input :key_field, :string, 'Source column to index by (does not rename)', nil
@@ -526,7 +526,7 @@ module SemanticsTSV
   input :header_hash, :string, 'Header marker; omit for native #', nil
   input :cast, :string, 'Cast parsed values: to_i or to_f', nil
   input :select, :string, 'Scout selection option', nil
-  input :grep, :string, 'Regex on parsed keys or individual cell values, not raw tab-delimited lines. No match returns a header-only TSV', nil
+  input :grep, :string, 'Regex on the interpreted key and projected value fields, after rekeying/projection; not raw lines. Include the field to be matched. No match returns a header-only TSV', nil
   input :merge, :select, 'Duplicate-key merge: true, false, concat; omit for native policy', nil, select_options: %w(true false concat)
   input :one2one, :boolean, 'Use Scout one2one behavior; omit for native policy', nil
   input :field, :string, 'Convenience single-field selection; do not combine with fields', nil
@@ -571,6 +571,7 @@ module SemanticsTSV
   end
   export :tsv_read
 
+  desc 'Inspect exact requested keys in request order. Returns JSON lookup records including found, value and missing_keys, NOT a TSV. For a reusable native table subset use tsv_read with keys and fields.'
   input :file, :file, 'Prepared Scout TSV file', nil, required: true
   input :keys, :array, 'Keys to fetch', [], required: true
   input :key_field, :string, 'Source column to index by', nil
@@ -582,7 +583,7 @@ module SemanticsTSV
   input :one2one, :boolean, 'Use Scout one2one behavior; omit for native policy', nil
   input :field, :string, 'Convenience single-field selection; do not combine with fields or column', nil
   input :source_type, :string, 'Override physical TSV interpretation', nil
-  task tsv_query: :json do |file, keys, key_field, fields, type, cast, column, merge, one2one, field, source_type|
+  task tsv_lookup: :json do |file, keys, key_field, fields, type, cast, column, merge, one2one, field, source_type|
     file = normalize(file, :read)
     TSVTasks.file!(file)
     requested_keys = TSVTasks.bounded_keys(keys)
@@ -606,7 +607,7 @@ module SemanticsTSV
      count: queries.count { |q| q[:found] }, requested_count: queries.size,
      queries: queries, missing_keys: queries.reject { |q| q[:found] }.map { |q| q[:key] }}
   end
-  export :tsv_query
+  export :tsv_lookup
 
   input :file, :file, 'TSV file path', nil, required: true
   input :key, :string, 'Existing key', nil, required: true
@@ -761,14 +762,15 @@ module SemanticsTSV
   end
   export :tsv_translate
 
+  desc 'Return one sorted page as a native Scout TSV, preserving the table schema and ordered rows. Default page_size is 500; use tsv_info for total key count and pass an explicit size for the whole table.'
   input :file, :file, 'Prepared Scout TSV file', nil, required: true
   input :column, :string, 'Value field name, the exact current key field label, or the reserved alias "key" (default); prefix with @ to select a value field literally named "key"', 'key'
   input :direction, :select, 'Sort direction', 'ascending', select_options: %w[ascending descending]
   input :page, :integer, '1-based page number', 1
-  input :page_size, :integer, "Rows per page; omitted uses the bounded default #{TSVTasks::DEFAULT_SORT_PAGE}. The page is never truncated silently: pass an explicit size for the whole table.", nil
+  input :page_size, :integer, "Rows per page; omitted uses the bounded default #{TSVTasks::DEFAULT_SORT_PAGE}. Pass an explicit size at least as large as the key count for the whole table.", nil
   input :cast, :select, 'Cast sort values numerically', nil, select_options: %w[to_i to_f]
-  input :just_keys, :boolean, 'Return only sorted keys instead of a TSV page', false
-  task tsv_sort: :json do |file, column, direction, page, page_size, cast, just_keys|
+  extension :tsv
+  task tsv_sort: :string do |file, column, direction, page, page_size, cast|
     file = normalize(file, :read)
     TSVTasks.file!(file)
     raise ParameterException, 'direction must be ascending or descending' unless %w[ascending descending].include?(direction.to_s)
@@ -802,16 +804,7 @@ module SemanticsTSV
              end
     per_page = TSVTasks.optional(page_size) ? TSVTasks::DEFAULT_SORT_PAGE : page_size.to_i
     page_keys = table.page(page.to_i, per_page, sort_field, true, direction.to_s == 'descending', &sorter) || []
-    if just_keys
-      {column: selected.empty? ? 'key' : selected, direction: direction.to_s,
-       page: page.to_i, page_size: per_page, total_keys: table.keys.length,
-       truncated: page_keys.length < table.keys.length, keys: page_keys}
-    else
-      {column: selected.empty? ? 'key' : selected, direction: direction.to_s,
-       page: page.to_i, page_size: per_page, total_keys: table.keys.length,
-       truncated: page_keys.length < table.keys.length,
-       tsv: TSVTasks.canonical_render(table, keys: page_keys)}
-    end
+    TSVTasks.canonical_render(table, keys: page_keys)
   end
   export :tsv_sort
   end # TASKS

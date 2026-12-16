@@ -18,8 +18,8 @@ Use `list_directory_page` for bounded discovery (immediate children, 100 entries
 `write` requires both `path` and `content`; `read` requires `path`. The
 execution surfaces take a script path the same way (`ruby` with
 `{"file": "tmp/script.rb"}`) and table inspection takes the table
-(`tsv_info` with `{"file": "results/counts.tsv"}`); both live in their
-own skills.
+(`Semantics`'s `tsv_info` with `{"file": "results/counts.tsv"}`); expose
+Semantics when native table inspection is needed. See `semantics-tsv`.
 
 Compact paging for long paths: `list_directory_page` with `relative: true`
 returns entry names relative to the listed directory, which is then included

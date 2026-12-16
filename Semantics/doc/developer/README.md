@@ -102,3 +102,20 @@ copies it exclusively to the named location. Do not cache mutations as normal
 exported jobs or put authorization in the gear scientific library. Native
 property code remains trusted project Ruby. No arbitrary expression evaluation
 is introduced. See `doc/user/Collections.md` for current limits.
+
+## Native TSV operations
+
+`lib/Semantics/tsv_tasks.rb` owns the native table task definitions.
+Workspace no longer registers them. The helpers use Scout's native TSV
+parser, selection, page and dumper contracts, with canonical rendering
+and no separate table format. `source_type` controls physical interpretation;
+`type` controls result conversion. The sandbox boundary is the Semantics
+scope; file mutations still use the shared AgentSuite mutation lock.
+
+`tsv_read`, `tsv_sort`, `tsv_merge`, `tsv_attach` and `tsv_translate`
+return native TSV text as persisted `.tsv` job products. `tsv_info` and
+`tsv_lookup` are JSON inspection products; `tsv_edit` is live (`export_exec`).
+Do not wrap table outputs in a JSON receipt. Native job inputs and `.info`
+retain computation provenance. Run `test/Semantics/tasks/test_tsv.rb` and
+`test/Semantics/tasks/test_tsv_installation.rb` in fresh Ruby processes.
+

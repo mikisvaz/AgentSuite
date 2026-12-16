@@ -2,6 +2,7 @@ require File.expand_path(__FILE__).sub(%r(/test/.*), '/test/test_helper.rb')
 require 'scout'
 require 'tmpdir'
 require 'fileutils'
+require 'stringio'
 
 # Scout resolves job paths from Workflow.directory, shared with every other
 # process on the host.  Two runs that hand a task the same non-default inputs
@@ -11,15 +12,37 @@ require 'fileutils'
 # returns for identical inputs.  Point the jobs root at a fresh directory per
 # process BEFORE the workflow loads, so every task directory derives from it
 # and the suite observes only its own executions.
-JOBS_ROOT = Dir.mktmpdir('workspace-tsv-jobs')
+JOBS_ROOT = Dir.mktmpdir('semantics-tsv-jobs')
 at_exit { FileUtils.remove_entry(JOBS_ROOT) }
 Workflow.directory = Path.setup(JOBS_ROOT)
 
 require File.expand_path('../../../workflow', __dir__)
+# Load Workspace explicitly only for the cross-workflow copy/retirement checks.
+require File.expand_path('../../../../Workspace/workflow', __dir__)
 
-class TestWorkspaceTSV < Test::Unit::TestCase
+class TestSemanticsTSV < Test::Unit::TestCase
+  def setup
+    @old_dir = Dir.pwd
+    @old_workspace_root = Workspace.root
+    Dir.chdir(ROOT)
+    Workspace.root = ROOT
+    @fixtures = Dir.mktmpdir('semantics-tsv-fixtures-', ROOT)
+    File.binwrite(File.join(@fixtures, 'navigation.tsv'),
+      "#: :type=:list\r\n#Waypoint\tSpeed\tHeading\tStatus\tCheckpoint\tNote\tCrew\r\nWP01\t12.5\tN\tactive\tCP-1\tfirst leg|calm seas\tAlice\r\nWP02\t\tNE\tpending\t\t\tBob|Carol\r\nWP03\t9.5\tS\tdelayed\tCP-3\tweather hold|awaiting window\t\r\nWP04\t\t\t\t\t\t\r\n")
+    File.binwrite(File.join(@fixtures, 'declared-single-multi.tsv'),
+      "#: :type=:single\n#Sample\tGene\tScore\tCohort\nS1\tTP53\t7.2\tA\nS2\tMYC\t-1.8\tB\n")
+    File.binwrite(File.join(@fixtures, 'flat-nav.tsv'),
+      "#: :type=:flat\n#Route\tWaypoint\noutbound\tWP01|WP02\nreturn\tWP03|WP01\n")
+  end
+
+  def teardown
+    FileUtils.remove_entry(@fixtures) if @fixtures && File.directory?(@fixtures)
+    Workspace.root = @old_workspace_root
+    Dir.chdir(@old_dir)
+  end
+
   def with_tsv(content, name = 'source.tsv')
-    Dir.mktmpdir('workspace-tsv') do |dir|
+    Dir.mktmpdir('semantics-tsv', ROOT) do |dir|
       path = File.join(dir, name)
       File.binwrite(path, content)
       yield path, dir
@@ -27,7 +50,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   end
 
   def job(name, **inputs)
-    Workspace.job(name, nil, inputs)
+    Semantics.job(name, nil, inputs)
   end
 
   def read_job(name, file, **inputs)
@@ -48,14 +71,14 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   def run_with_harness_return_path(name, **inputs)
     effective = inputs.reject { |_key, value| value == '' }
     expected = job(name, **effective).path.to_s
-    path = LLM.call_workflow(Workspace, name, inputs.merge(return_path: true)).to_s
+    path = LLM.call_workflow(Semantics, name, inputs.merge(return_path: true)).to_s
     assert(File.file?(path), 'harness return_path points to the persisted job result')
     assert_equal File.expand_path(expected), File.expand_path(path)
     path
   end
 
   def inputs_for(name)
-    Workspace.tasks[name].inputs.map { |input| input.respond_to?(:name) ? input.name : input }
+    Semantics.tasks[name].inputs.map { |input| input.respond_to?(:name) ? input.name : input }
   end
 
   def error_message(job)
@@ -70,17 +93,19 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   # ------------------------------------------------------------------
 
   def test_task_surface_is_consolidated_and_harness_owns_return_path
-    names = Workspace.tasks.keys.grep(/\Atsv_/).map(&:to_sym).sort
-    assert_equal %i[tsv_attach tsv_edit tsv_info tsv_merge tsv_query tsv_read tsv_sort tsv_translate], names
+    names = Semantics.tasks.keys.grep(/\Atsv_/).map(&:to_sym).sort
+    assert_empty Workspace.tasks.keys.grep(/\Atsv_/), 'Workspace no longer registers TSV tools'
+    refute_includes inputs_for(:tsv_sort), :just_keys
+    assert_equal %i[tsv_attach tsv_edit tsv_info tsv_lookup tsv_merge tsv_read tsv_sort tsv_translate], names
     names.each do |name|
       inputs = inputs_for(name)
       assert_not_include inputs, :return_path, "#{name} must not declare the harness option as a task input"
     end
-    %i[tsv_query tsv_edit tsv_merge tsv_attach tsv_translate].each do |name|
+    %i[tsv_lookup tsv_edit tsv_merge tsv_attach tsv_translate].each do |name|
       inputs = inputs_for(name)
       assert_empty(%i[sep sep2 header_hash] & inputs, "#{name} consumes prepared Scout TSV")
     end
-    tool = LLM.task_tool_definition(Workspace, :tsv_read)
+    tool = LLM.task_tool_definition(Semantics, :tsv_read)
     assert_include tool[:parameters][:properties].keys.map(&:to_sym), :return_path
     assert_equal 'boolean', tool[:parameters][:properties][:return_path][:type].to_s
     assert_match /return the path/, tool[:parameters][:properties][:return_path][:description].to_s,
@@ -94,15 +119,15 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       # persisted job path instead of the task's text product.
       refute_includes inputs_for(:tsv_read), :return_path
 
-      job = Workspace.job(:tsv_read, nil, file: file)
-      returned = LLM.call_workflow(Workspace, :tsv_read, {file: file})
+      job = Semantics.job(:tsv_read, nil, file: file)
+      returned = LLM.call_workflow(Semantics, :tsv_read, {file: file})
       assert_equal job.path.to_s, returned.path.to_s,
                    'without return_path the harness hands back the job itself'
       assert_equal job.run.to_s, returned.run.to_s, 'the job product is the rendered Scout TSV text'
       answer = returned.run.to_s
       assert_match(/\A#:/, answer)
 
-      path = LLM.call_workflow(Workspace, :tsv_read, {file: file, return_path: true}).to_s
+      path = LLM.call_workflow(Semantics, :tsv_read, {file: file, return_path: true}).to_s
       assert(File.file?(path), 'return_path yields the persisted job result path')
       assert_equal job.run.to_s, File.binread(path)
     end
@@ -207,7 +232,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
 
   # A grant directory outside every configured grant, used to prove that
   # mutation authorization does not fall back to OS writability.
-  ISOLATED_ROOT = '/var/tmp/workspace-tsv-isolated'
+  ISOLATED_ROOT = '/var/tmp/semantics-tsv-isolated'
 
   def test_ungranted_writable_file_can_be_read_but_not_mutated
     FileUtils.mkdir_p(ISOLATED_ROOT)
@@ -232,7 +257,8 @@ class TestWorkspaceTSV < Test::Unit::TestCase
         # used to be dropped before the mutations, so both jobs failed at
         # normalize(file, :read) — a read denial).
         assert_includes (Thread.current['allowed_read_paths'] || []), file
-        assert_raise(SandboxAccessViolation) { read_job(:tsv_edit, file, key: 'GRANT1', field: 'Score', value: '7').run }
+        denial = assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'GRANT1', field: 'Score', value: '7').run }
+        assert_match(/not write authorized/, denial.message)
         assert_equal before, File.binread(file), 'the mutation was refused before opening for rewrite'
       end
     end
@@ -253,7 +279,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     # returned exception object (call_workflow rescues ScoutException
     # and returns $!), a successful run with return_path yields the
     # persisted job result path.
-    LLM.call_workflow(Workspace, name, inputs.merge(return_path: true))
+    LLM.call_workflow(Semantics, name, inputs.merge(return_path: true))
   end
 
   def info_result(file, **inputs)
@@ -271,7 +297,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     # byte-identical; reopening the saved product with the ordinary Scout
     # parser and NO overrides recovers the metadata and every cell; the
     # actual return_path and the authorized copy are exercised.
-    source = File.join(ROOT, 'fit-fixtures', 'navigation.tsv')
+    source = File.join(@fixtures, 'navigation.tsv')
     source_bytes = File.binread(source)
 
     path = dispatcher_result(:tsv_read, file: source, type: 'list',
@@ -280,7 +306,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
 
     # The authorized copy: the exported copy task, not a bare File.write.
     FileUtils.mkdir_p(File.join(ROOT, 'tmp'))
-    copied = File.join(Dir.mktmpdir('workspace-tsv-copy', File.join(ROOT, 'tmp')), 'navigation.tsv')
+    copied = File.join(Dir.mktmpdir('semantics-tsv-copy', File.join(ROOT, 'tmp')), 'navigation.tsv')
     LLM.call_workflow(Workspace, :copy, {source: path, target: copied})
     assert_equal File.binread(path), File.binread(copied),
                  'metadata and content survive the authorized copy'
@@ -304,10 +330,10 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   def test_read_and_save_example_invocation_with_relative_fixture_path
     # The documented example invocation, verbatim, including the relative
     # path: it resolves against the workflow root.
-    assert_equal ROOT, Workspace.root_path.to_s,
+    assert_equal File.realpath(ROOT), Semantics::Collections.root,
                  'relative fixture paths resolve against the checkout root; run the suite from there'
-    path = LLM.call_workflow(Workspace, :tsv_read,
-      {'file' => 'fit-fixtures/navigation.tsv', 'type' => 'list',
+    path = LLM.call_workflow(Semantics, :tsv_read,
+      {'file' => File.join(@fixtures.delete_prefix(ROOT + '/'), 'navigation.tsv'), 'type' => 'list',
        'namespace' => 'fit/navigation-check-ledger', 'return_path' => true}).to_s
     assert(File.file?(path))
     table = TSV.open(path, persist: false)
@@ -320,7 +346,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     # Criterion 2: a wrongly-declared-:single source with multiple physical
     # fields, explicitly read as list, keeps every value and field; the
     # output declares list; the input is unchanged.
-    source = File.join(ROOT, 'fit-fixtures', 'declared-single-multi.tsv')
+    source = File.join(@fixtures, 'declared-single-multi.tsv')
     before = File.binread(source)
     path = dispatcher_result(:tsv_read, file: source, source_type: 'list').to_s
     table = TSV.open(path, persist: false)
@@ -336,7 +362,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     # consistently serialized; an unintended multi-field-to-single
     # materialization is rejected with a diagnostic instead of silently
     # dropping fields or emitting an inconsistent header.
-    source = File.join(ROOT, 'fit-fixtures', 'declared-single-multi.tsv')
+    source = File.join(@fixtures, 'declared-single-multi.tsv')
     before = File.binread(source)
 
     path = dispatcher_result(:tsv_read, file: source, type: 'single', fields: ['Score']).to_s
@@ -393,7 +419,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     {
       File.join(ROOT, 'doc/user/examples/tsv/signatures.tsv') => :list,
       File.join(ROOT, 'doc/user/examples/tsv/targets.tsv') => :double,
-      File.join(ROOT, 'fit-fixtures/flat-nav.tsv') => :flat
+      File.join(@fixtures, 'flat-nav.tsv') => :flat
     }.each do |file, type|
       before = File.binread(file)
       path = dispatcher_result(:tsv_read, file: file).to_s
@@ -407,7 +433,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       refute before.include?("\r\n"), "#{File.basename(file)} keeps its LF line endings"
     end
 
-    table = TSV.open(dispatcher_result(:tsv_read, file: File.join(ROOT, 'fit-fixtures/flat-nav.tsv')).to_s, persist: false)
+    table = TSV.open(dispatcher_result(:tsv_read, file: File.join(@fixtures, 'flat-nav.tsv')).to_s, persist: false)
     assert_equal %w[WP01 WP02], table['outbound']
     assert_equal %w[WP03 WP01], table['return']
   end
@@ -415,9 +441,9 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   def test_no_tsv_set_metadata_remains_at_the_export_surface
     # Criterion 5: the mutation interface is gone from the exported task
     # surface, and the dispatcher refuses to build a job for it.
-    refute_includes Workspace.tasks.keys.map(&:to_sym), :tsv_set_metadata
-    assert_raise(TaskNotFound) { Workspace.job(:tsv_set_metadata, nil, {}) }
-    assert_raise(TaskNotFound) { LLM.call_workflow(Workspace, :tsv_set_metadata, {file: 'fit-fixtures/navigation.tsv'}) }
+    refute_includes Semantics.tasks.keys.map(&:to_sym), :tsv_set_metadata
+    assert_raise(TaskNotFound) { Semantics.job(:tsv_set_metadata, nil, {}) }
+    assert_raise(TaskNotFound) { LLM.call_workflow(Semantics, :tsv_set_metadata, {file: File.join(@fixtures.delete_prefix(ROOT + '/'), 'navigation.tsv')}) }
   end
 
   # ------------------------------------------------------------------
@@ -478,7 +504,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       prepared = read_job(:tsv_read, csv, type: 'double', sep: ',', header_hash: '').run
       canonical = File.join(dir, 'prepared.tsv')
       File.write(canonical, prepared)
-      result = read_job(:tsv_query, canonical, keys: ['A']).run
+      result = read_job(:tsv_lookup, canonical, keys: ['A']).run
       assert_equal 'ID', result[:key_field]
       assert_equal %w[Score], result[:fields]
       assert_equal [['12', '13']], result[:queries].first[:value]
@@ -486,40 +512,40 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   end
 
   # ------------------------------------------------------------------
-  # tsv_query field resolver
+  # tsv_lookup field resolver
   # ------------------------------------------------------------------
 
   def test_query_returns_request_order_missing_keys_and_recursively_casts_without_column
     with_tsv("#: :type=:double\n#ID\tScore\nA\t12|13\nB\t20\n") do |file, _dir|
-      result = read_job(:tsv_query, file, keys: %w[B missing A], cast: 'to_i').run
+      result = read_job(:tsv_lookup, file, keys: %w[B missing A], cast: 'to_i').run
       assert_equal %w[B missing A], result[:queries].map { |entry| entry[:key] }
       assert_equal [[[20]], nil, [[12, 13]]], result[:queries].map { |entry| entry[:value] }
       assert_equal ['missing'], result[:missing_keys]
 
-      selected = read_job(:tsv_query, file, keys: ['A'], column: 'key', cast: 'to_i').run
+      selected = read_job(:tsv_lookup, file, keys: ['A'], column: 'key', cast: 'to_i').run
       assert_equal 'A', selected[:queries].first[:value]
 
       list_file = File.join(File.dirname(file), 'list.tsv')
       File.write(list_file, "#: :type=:list\n#ID\tGene\tScore\nA\tTP53\t7\n")
-      list_query = read_job(:tsv_query, list_file, keys: ['A'], column: 'Score').run
+      list_query = read_job(:tsv_lookup, list_file, keys: ['A'], column: 'Score').run
       assert_equal ['7'], list_query[:queries].first[:value]
     end
   end
 
   def test_query_accepts_the_actual_key_label_the_key_alias_and_value_fields
     with_tsv("#Gene ID\tScore\nG2\t4\n", 'gene.tsv') do |file, _dir|
-      by_label = read_job(:tsv_query, file, keys: ['G2'], column: 'Gene ID').run
+      by_label = read_job(:tsv_lookup, file, keys: ['G2'], column: 'Gene ID').run
       assert_equal 'G2', by_label[:queries].first[:value]
-      by_alias = read_job(:tsv_query, file, keys: ['G2'], column: 'key').run
+      by_alias = read_job(:tsv_lookup, file, keys: ['G2'], column: 'key').run
       assert_equal 'G2', by_alias[:queries].first[:value]
-      by_value = read_job(:tsv_query, file, keys: ['G2'], column: 'Score').run
+      by_value = read_job(:tsv_lookup, file, keys: ['G2'], column: 'Score').run
       assert_equal ['4'], by_value[:queries].first[:value]
     end
   end
 
   def test_query_lists_the_actual_key_label_and_value_fields_on_unknown_names
     with_tsv("#Gene ID\tScore\nG2\t4\n", 'gene.tsv') do |file, _dir|
-      message = error_message(read_job(:tsv_query, file, keys: ['G2'], column: 'Other'))
+      message = error_message(read_job(:tsv_lookup, file, keys: ['G2'], column: 'Other'))
       assert_not_nil message
       assert_match(/Unknown TSV column "Other"/, message)
       assert_match(/Key field: "Gene ID"/, message)
@@ -529,30 +555,30 @@ class TestWorkspaceTSV < Test::Unit::TestCase
 
   def test_query_keeps_the_key_alias_working_when_a_value_field_is_named_key
     with_tsv("#Gene ID\tkey\tScore\nG2\tG\t4\n", 'alias.tsv') do |file, _dir|
-      by_alias = read_job(:tsv_query, file, keys: ['G2'], column: 'key').run
+      by_alias = read_job(:tsv_lookup, file, keys: ['G2'], column: 'key').run
       assert_equal 'G2', by_alias[:queries].first[:value], 'the alias still means the key column'
-      escaped = read_job(:tsv_query, file, keys: ['G2'], column: '@key').run
+      escaped = read_job(:tsv_lookup, file, keys: ['G2'], column: '@key').run
       assert_equal ['G'], escaped[:queries].first[:value], '@key selects the literal value field'
     end
   end
 
   def test_query_rejects_invalid_cast_and_conflicting_field_column
     with_tsv("#: :type=:single\n#ID\tScore\nA\t12\n") do |file, _dir|
-      assert_raise(ParameterException) { read_job(:tsv_query, file, keys: ['A'], cast: 'to_s').run }
-      assert_raise(ParameterException) { read_job(:tsv_query, file, keys: ['A'], column: 'Other').run }
-      assert_raise(ParameterException) { read_job(:tsv_query, file, keys: ['A'], column: 'Score', field: 'Score').run }
+      assert_raise(ParameterException) { read_job(:tsv_lookup, file, keys: ['A'], cast: 'to_s').run }
+      assert_raise(ParameterException) { read_job(:tsv_lookup, file, keys: ['A'], column: 'Other').run }
+      assert_raise(ParameterException) { read_job(:tsv_lookup, file, keys: ['A'], column: 'Score', field: 'Score').run }
     end
   end
 
   def test_query_caps_the_number_of_requested_keys
     with_tsv("#: :type=:single\n#ID\tScore\nA\t12\n") do |file, _dir|
-      many = (1..(Workspace::TSVTasks::QUERY_KEY_LIMIT + 1)).map(&:to_s)
-      message = error_message(read_job(:tsv_query, file, keys: many))
+      many = (1..(Semantics::TSVTasks::QUERY_KEY_LIMIT + 1)).map(&:to_s)
+      message = error_message(read_job(:tsv_lookup, file, keys: many))
       assert_not_nil message
       assert_match(/capped/, message)
-      within = (1..Workspace::TSVTasks::QUERY_KEY_LIMIT).map(&:to_s)
-      result = read_job(:tsv_query, file, keys: within).run
-      assert_equal Workspace::TSVTasks::QUERY_KEY_LIMIT, result[:queries].length
+      within = (1..Semantics::TSVTasks::QUERY_KEY_LIMIT).map(&:to_s)
+      result = read_job(:tsv_lookup, file, keys: within).run
+      assert_equal Semantics::TSVTasks::QUERY_KEY_LIMIT, result[:queries].length
     end
   end
 
@@ -564,7 +590,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   # yields a temporary file carrying the task's text product, not a
   # persisted job path — the same contract write/patch/precise_edit have.
   def edit_return_path_result(**inputs)
-    path = LLM.call_workflow(Workspace, :tsv_edit, inputs.merge(return_path: true)).to_s
+    path = LLM.call_workflow(Semantics, :tsv_edit, inputs.merge(return_path: true)).to_s
     assert(File.file?(path), 'return_path yields a readable file for export_exec results')
     path
   end
@@ -719,32 +745,31 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   # tsv_sort
   # ------------------------------------------------------------------
 
-  def test_sort_by_numeric_field_pages_and_returns_keys_or_tsv
+  def test_sort_by_numeric_field_returns_native_tsv_pages
     with_tsv("#: :type=:double\n#ID\tScore\tGene\nA\t10\tAlpha\nB\t2\tBeta\nC\t30\tGamma\n") do |file, _dir|
-      keys = read_job(:tsv_sort, file, column: 'Score', cast: 'to_i', page: 1, page_size: 2, just_keys: true).run
-      assert_equal %w[B A], keys[:keys]
-      assert_equal 3, keys[:total_keys]
+      keys = read_job(:tsv_sort, file, column: 'Score', cast: 'to_i', page: 1, page_size: 2).run
+      assert_equal %w[B A], TSV.open(StringIO.new(keys), persist: false).keys
 
-      floats = read_job(:tsv_sort, file, column: 'Score', cast: 'to_f', page: 1, page_size: 2, just_keys: true).run
-      assert_equal %w[B A], floats[:keys]
+      floats = read_job(:tsv_sort, file, column: 'Score', cast: 'to_f', page: 1, page_size: 2).run
+      assert_equal %w[B A], TSV.open(StringIO.new(floats), persist: false).keys
 
       page = read_job(:tsv_sort, file, column: 'Score', cast: 'to_i', direction: 'descending', page: 2, page_size: 2).run
-      table = TSV.open(StringIO.new(page[:tsv]), persist: false)
+      table = TSV.open(StringIO.new(page), persist: false)
       assert_equal ['B'], table.keys
       assert_equal %w[Score Gene], table.fields
       assert_equal ['2'], table['B'][0]
 
-      all_keys = read_job(:tsv_sort, file, column: 'key', just_keys: true).run
-      assert_equal %w[A B C], all_keys[:keys]
+      all_keys = read_job(:tsv_sort, file, column: 'key').run
+      assert_equal %w[A B C], TSV.open(StringIO.new(all_keys), persist: false).keys
     end
   end
 
   def test_sort_accepts_the_actual_key_label_and_matches_the_alias_order
     with_tsv("#Gene ID\tScore\nG2\t4\nG1\t9\n", 'gene.tsv') do |file, _dir|
-      by_label = read_job(:tsv_sort, file, column: 'Gene ID', just_keys: true).run
-      by_alias = read_job(:tsv_sort, file, column: 'key', just_keys: true).run
-      assert_equal by_alias[:keys], by_label[:keys], 'sorting by the key label and by the alias agree'
-      assert_equal %w[G1 G2], by_label[:keys]
+      by_label = read_job(:tsv_sort, file, column: 'Gene ID').run
+      by_alias = read_job(:tsv_sort, file, column: 'key').run
+      assert_equal TSV.open(StringIO.new(by_alias), persist: false).keys, TSV.open(StringIO.new(by_label), persist: false).keys, 'sorting by the key label and by the alias agree'
+      assert_equal %w[G1 G2], TSV.open(StringIO.new(by_label), persist: false).keys
     end
   end
 
@@ -758,14 +783,14 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     # (or crashed traverse on scout-gear 10.13.1), so @key sorted by the row
     # key. The RESOLVED field must be what reaches TSV#page.
     with_tsv("#: :type=:double\n#ID\tkey\nRow1\tzzz\nRow2\tmmm\nRow3\taaa\n", 'opposite.tsv') do |file, _dir|
-      by_escape = read_job(:tsv_sort, file, column: '@key', just_keys: true, page_size: 10).run
-      assert_equal %w[Row3 Row2 Row1], by_escape[:keys], 'sort by the literal "key" value field follows the FIELD order'
+      by_escape = read_job(:tsv_sort, file, column: '@key', page_size: 10).run
+      assert_equal %w[Row3 Row2 Row1], TSV.open(StringIO.new(by_escape), persist: false).keys, 'sort by the literal "key" value field follows the FIELD order'
 
-      by_alias = read_job(:tsv_sort, file, column: 'key', just_keys: true, page_size: 10).run
-      assert_equal %w[Row1 Row2 Row3], by_alias[:keys], 'sort by the reserved alias follows the ROW-KEY order'
+      by_alias = read_job(:tsv_sort, file, column: 'key', page_size: 10).run
+      assert_equal %w[Row1 Row2 Row3], TSV.open(StringIO.new(by_alias), persist: false).keys, 'sort by the reserved alias follows the ROW-KEY order'
 
-      by_label = read_job(:tsv_sort, file, column: 'ID', just_keys: true, page_size: 10).run
-      assert_equal by_alias[:keys], by_label[:keys], 'the key label and the alias agree'
+      by_label = read_job(:tsv_sort, file, column: 'ID', page_size: 10).run
+      assert_equal TSV.open(StringIO.new(by_alias), persist: false).keys, TSV.open(StringIO.new(by_label), persist: false).keys, 'the key label and the alias agree'
     end
   end
 
@@ -778,12 +803,17 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     end
   end
 
-  def test_sort_defaults_to_a_bounded_page_and_reports_truncation
-    with_tsv("#: :type=:single\n#ID\tScore\nA\t12\n") do |file, _dir|
-      page = read_job(:tsv_sort, file, just_keys: true).run
-      assert_equal Workspace::TSVTasks::DEFAULT_SORT_PAGE, page[:page_size], 'omitted page_size is bounded'
-      assert_equal ['A'], page[:keys]
-      assert_equal false, page[:truncated]
+  def test_sort_defaults_to_a_bounded_native_page
+    count = Semantics::TSVTasks::DEFAULT_SORT_PAGE + 1
+    rows = (1..count).map { |i| "K%04d\t%d\n" % [i, i] }.join
+    with_tsv("#: :type=:single\n#ID\tScore\n" + rows) do |file, _dir|
+      page = TSV.open(StringIO.new(read_job(:tsv_sort, file).run), persist: false)
+      assert_equal count - 1, page.keys.length
+      assert_equal 'K0001', page.keys.first
+      assert_equal 'K0500', page.keys.last
+      all = TSV.open(StringIO.new(read_job(:tsv_sort, file, page_size: count).run), persist: false)
+      assert_equal count, all.keys.length
+      assert_equal 'K0501', all.keys.last
     end
   end
 
@@ -794,22 +824,57 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       assert_raise(ParameterException) { read_job(:tsv_sort, file, direction: 'sideways').run }
       assert_raise(ParameterException) { read_job(:tsv_sort, file, page: 0).run }
       assert_raise(ParameterException) { read_job(:tsv_sort, file, page_size: 0).run }
-      empty_page = read_job(:tsv_sort, file, page: 3, page_size: 1, just_keys: true).run
-      assert_equal [], empty_page[:keys]
+      empty_page = read_job(:tsv_sort, file, page: 3, page_size: 1).run
+      assert_equal [], TSV.open(StringIO.new(empty_page), persist: false).keys
     end
   end
 
   def test_sort_float_cast_and_full_tsv_preserve_sorted_key_order
     with_tsv("#: :type=:double\n#ID\tScore\tTags\nA\t10.1\ta|b\nB\t2.2\tc\nC\t1.5\td\n") do |file, _dir|
-      keys = read_job(:tsv_sort, file, column: 'Score', cast: 'to_f', just_keys: true).run
-      assert_equal %w[C B A], keys[:keys]
+      keys = read_job(:tsv_sort, file, column: 'Score', cast: 'to_f').run
+      assert_equal %w[C B A], TSV.open(StringIO.new(keys), persist: false).keys
 
       page = read_job(:tsv_sort, file, column: 'Score', cast: 'to_f').run
-      table = TSV.open(StringIO.new(page[:tsv]), persist: false)
+      table = TSV.open(StringIO.new(page), persist: false)
       assert_equal %w[C B A], table.keys
       assert_equal ['d'], table['C'][1]
     end
   end
+  def test_persisted_table_selection_and_sort_compose_without_json
+    with_tsv("#: :type=:list#:namespace=study\n#ID\tScore\tNote\nA\t2\t\nB\t10\tpresent\nC\t1\tother\n") do |file, dir|
+      subset = dispatcher_result(:tsv_read, file: file, keys: %w[B A X], fields: ['Score', 'Note']).to_s
+      assert_match(/\.tsv\z/, subset)
+      table = TSV.open(subset, persist: false)
+      assert_equal %w[A B], table.keys
+      assert_equal 'study', table.namespace
+      assert_equal ['2', ''], table['A']
+      sort_path = dispatcher_result(:tsv_sort, file: subset, column: 'Score', cast: 'to_f', direction: 'descending').to_s
+      assert_match(/\.tsv\z/, sort_path)
+      sorted = TSV.open(sort_path, persist: false)
+      assert_equal %w[B A], sorted.keys
+      assert_equal table['A'], sorted['A']
+      assert_equal 'study', sorted.namespace
+      saved = File.join(dir, 'sorted.tsv')
+      LLM.call_workflow(Semantics, :tsv_sort, {file: subset, column: 'Score', cast: 'to_f', direction: 'descending', save_as: saved})
+      assert_equal File.binread(sort_path), File.binread(saved)
+      reopened = dispatcher_result(:tsv_read, file: saved, keys: ['A']).to_s
+      assert_equal ['A'], TSV.open(reopened, persist: false).keys
+    end
+  end
+
+  def test_lookup_preserves_request_order_and_absent_vs_empty
+    with_tsv("#: :type=:list\n#ID\tScore\nA\t0\nB\t\n") do |file, _dir|
+      result = read_job(:tsv_lookup, file, keys: %w[B X A B]).run
+      assert_equal %w[B X A B], result[:queries].map { |q| q[:key] }
+      assert_equal [true, false, true, true], result[:queries].map { |q| q[:found] }
+      assert_equal ['X'], result[:missing_keys]
+      assert_equal 3, result[:count]
+      assert_equal 4, result[:requested_count]
+      assert_equal ['0'], result[:queries][2][:value]
+      assert_nil result[:queries][1][:value]
+    end
+  end
+
   def test_default_read_preserves_annotated_source_type
     {'single' => "#ID\tValue\nA\t1\n", 'list' => "#ID\tValue\tOther\nA\tA|B\t\n", 'flat' => "#ID\tValue\nA\tA|B\n", 'double' => "#ID\tValue\tOther\nA\tA|B\t\n"}.each do |type, records|
       with_tsv("#: :type=:#{type}\n#{records}") do |file, _|
@@ -826,7 +891,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
     # Cheap header diagnostics: a single interpretation over several value
     # fields projects them all onto one scalar slot. Reported, not
     # enforced; intentional single-field projections are not ambiguous.
-    source = File.join(ROOT, 'fit-fixtures', 'declared-single-multi.tsv')
+    source = File.join(@fixtures, 'declared-single-multi.tsv')
     result = info_result(source)
     ambiguity = result[:schema_ambiguity]
     assert_not_nil ambiguity, 'the multi-field single projection is disclosed'
@@ -940,7 +1005,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
         assert_kind_of ParameterException, error
         assert_match(/Invalid TSV .*type/, error.message)
       end
-      assert_raise(ParameterException) { read_job(:tsv_query, file, keys: ['TP53']).run }
+      assert_raise(ParameterException) { read_job(:tsv_lookup, file, keys: ['TP53']).run }
       assert_raise(ParameterException) { read_job(:tsv_edit, file, key: 'TP53', field: 'Score', value: '7').run }
       assert_equal before, File.binread(file)
     end
@@ -973,7 +1038,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
       path = dispatcher_result(:tsv_read, **opts).to_s
       table = TSV.open(path, persist: false)
       assert_equal [['TP53'], ['7.2']], table['S1']
-      query_path = dispatcher_result(:tsv_query, **opts.merge(keys: ['S1'])).to_s
+      query_path = dispatcher_result(:tsv_lookup, **opts.merge(keys: ['S1'])).to_s
       query = JSON.parse(File.read(query_path))
       assert_equal table['S1'], query['queries'].first['value']
       assert_equal before, File.binread(file)
@@ -982,7 +1047,7 @@ class TestWorkspaceTSV < Test::Unit::TestCase
 
   def test_literal_pipe_conversion_vs_reinterpretation
     with_tsv("#: :type=:list\n#ID\tNote\nA\tfirst|second\n") do |file, _|
-      converted = read_job(:tsv_query, file, keys: ['A'], type: 'double').run
+      converted = read_job(:tsv_lookup, file, keys: ['A'], type: 'double').run
       assert_equal [['first|second']], converted[:queries].first[:value]
       # Native in-memory conversion is valid, but the canonical double TSV
       # format cannot encode a literal pipe inside a single sub-value.
@@ -995,11 +1060,11 @@ class TestWorkspaceTSV < Test::Unit::TestCase
 
   def test_native_declared_defaults_are_not_shadowed
     with_tsv("#: :type=:double#:sep2=;#:merge=false\n#ID\tScore\nA\t1;2\nA\t3;4\n") do |file, _|
-      q = read_job(:tsv_query, file, keys: ['A']).run
+      q = read_job(:tsv_lookup, file, keys: ['A']).run
       assert_equal [%w[3 4]], q[:queries].first[:value]
       path = dispatcher_result(:tsv_read, file: file).to_s
       assert_equal [%w[3 4]], TSV.open(path, persist: false)['A']
-      q = read_job(:tsv_query, file, keys: ['A'], merge: 'true').run
+      q = read_job(:tsv_lookup, file, keys: ['A'], merge: 'true').run
       assert_equal [%w[1 2 3 4]], q[:queries].first[:value]
     end
   end
@@ -1083,13 +1148,13 @@ class TestWorkspaceTSV < Test::Unit::TestCase
   def test_exported_edit_rerun_after_external_revert_reapplies_the_write
     with_tsv("#: :type=:single\n#Gene\tScore\nTP53\t2.4\nMYC\t-1.8\n") do |file, _dir|
       original = File.binread(file)
-      LLM.call_workflow(Workspace, :tsv_edit, {file: file, key: 'TP53', field: 'Score', value: '7'})
+      LLM.call_workflow(Semantics, :tsv_edit, {file: file, key: 'TP53', field: 'Score', value: '7'})
       assert_equal '7', TSV.open(file, persist: false)['TP53']
 
       File.binwrite(file, original)
       assert_equal '2.4', TSV.open(file, persist: false)['TP53']
 
-      LLM.call_workflow(Workspace, :tsv_edit, {file: file, key: 'TP53', field: 'Score', value: '7'})
+      LLM.call_workflow(Semantics, :tsv_edit, {file: file, key: 'TP53', field: 'Score', value: '7'})
       assert_equal '7', TSV.open(file, persist: false)['TP53'],
                    'the identical re-request re-applies the write (export_exec runs live on every call)'
     end

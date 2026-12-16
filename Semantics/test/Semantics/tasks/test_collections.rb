@@ -83,6 +83,29 @@ class TestSemanticsCollections < Test::Unit::TestCase
     assert_equal 1, call(:entity_list_info, name: shared['name'])['count']
   end
 
+  def test_type_driven_comparison_on_a_named_map
+    all = create('CollectionTestTF/all', %w[A B C D E F])
+    File.write('numeric-scores.tsv', "#: :type=:list#:cast=:to_f#:namespace=test\n#Collection test TF\tScore\nA\t0\nB\t0.0\nC\t\nD\t-1.0\nE\t2\nF\t10\n")
+    map = call(:entity_map_select, name: 'CollectionTestTF/numeric-scores',
+               list: all['name'], file: 'numeric-scores.tsv', fields: ['Score'])
+    cases = [
+      ['eq', 0, %w[A B]], ['ne', 0, %w[D E F]],
+      ['gt', 2, %w[F]], ['ge', 2, %w[E F]],
+      ['lt', 2, %w[A B D]], ['le', 2, %w[A B D E]],
+      ['gt', '3', []], ['lt', '3', %w[A B D E F]],
+      ['missing', nil, %w[C]]
+    ]
+    cases.each_with_index do |(op, value, members), i|
+      predicate = {field: 'Score', op: op}
+      predicate[:value] = value unless op == 'missing'
+      result = call(:entity_list_create, name: "CollectionTestTF/comparison-#{i}",
+                    map: map['name'], where: JSON.generate([predicate]))
+      assert_equal members, result['preview'], "#{op} #{value.inspect}"
+      assert_equal all['annotations'], result['annotations']
+      assert_equal File.binread(result['artifact']), File.binread(result['path'])
+    end
+  end
+
   def test_named_map_restriction_and_working_name_management
     a = create('CollectionTestTF/a', %w[A B X])
     create('CollectionTestTF/b', %w[B])

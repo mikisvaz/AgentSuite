@@ -1,12 +1,12 @@
-> See [Operational contract](OperationalContract.md#specialized-tsv-tools): native source interpretation, type conversion and nonmutating read-and-save.
+> See [TSV tools](TSV.md) for tool ownership, composition and migration.
 
-# Working with TSV files in Workspace
+# Working with TSV files in Semantics
 
-Workspace provides a small suite for inspecting, reading, querying, editing,
+Semantics provides a small suite for inspecting, reading, querying, editing,
 merging, attaching, translating, and sorting Scout TSV data.
 The implementation uses Scout TSV parsing and serialization rather than
 defining an independent format. This document carries the per-input detail for
-the eight TSV tasks; the README summarizes them. TSV value-type semantics
+the eight TSV tasks; [TSV.md](TSV.md) summarizes them. TSV value-type semantics
 (`single`/`list`/`flat`/`double`, `sep2`) are Scout `TSV` semantics, documented
 in scout-gear `doc/user/ProcessingTabularData.md`.
 
@@ -37,7 +37,7 @@ MYC	-1.8	down
   `#: :type=:single#:cast=:to_f`. Spaces are valid within values:
   `#: :namespace=My Scientific Project#:type=:list`. Space-separated
   option pairs are not a second grammar. Invalid TSV types raise a native
-  exception; Workspace does not automatically repair headers.
+  exception; Semantics does not automatically repair headers.
 - Data lines do not carry a header marker. `#:` metadata and the `#` field
   header are not interchangeable. Do not write an unmarked column-name line
   or discard all `#` lines as comments.
@@ -75,7 +75,7 @@ records can merge (`double`, `flat`) or overwrite (`single`, `list`).
 
 ### Source interpretation versus result conversion
 
-Workspace follows the native `TSV.open` distinction:
+Semantics follows the native `TSV.open` distinction:
 
 | Option | Meaning |
 |---|---|
@@ -85,16 +85,16 @@ Workspace follows the native `TSV.open` distinction:
 
 A correctly declared one-value `single` TSV can be converted to `list` or
 `double` with `type`. If a file incorrectly declares `single` but has several
-value columns, use `source_type: "list"`. The old Workspace `type` override
+value columns, use `source_type: "list"`. The old `type` override
 used to mean physical reinterpretation: migrate such calls to `source_type`.
 The ordinary `type` conversion may intentionally discard multiplicity (for
-example double to list). Workspace refuses a multi-field scalar interpretation
+example double to list). Semantics refuses a multi-field scalar interpretation
 unless one field is explicitly selected (`fields: ["Score"]` or `field: "Score"`).
 
 For a scalar list value `first|second`, conversion to double preserves one
 literal value in memory; reinterpretation as double splits it into two values.
 The canonical double representation cannot encode a literal `|` inside a
-single sub-value. `tsv_query` may return the in-memory conversion; `tsv_read`
+single sub-value. `tsv_lookup` may return the in-memory conversion; `tsv_read`
 refuses an unrepresentable result instead of changing its meaning on disk.
 
 Keep identifiers as strings, including leading zeros. Missing values are not
@@ -102,7 +102,7 @@ zeros. A literal tab or newline in a value, or a literal sub-value separator
 in a multi-valued field, needs explicit handling rather than ordinary CSV
 quoting: do not assume Scout decodes CSV quoting in canonical TSVs.
 
-## Small keyed selections: `tsv_info` and `tsv_query`
+## Small keyed selections: `tsv_info` and `tsv_lookup`
 
 `tsv_info` reports interpreted key/fields/type, cast, namespace and identifiers,
 plus `declared_type`, `source_type` and the physical header fields. Its
@@ -115,7 +115,7 @@ quoted record boundaries. Blank TSV lines are reported separately. Native TSV
 rows or computing counts. It is not a raw byte-offset inspection. `tsv_info`
 never modifies its source; `schema_ambiguity` is a diagnostic, not a repair.
 
-`tsv_query` fetches exact keys and returns JSON records in request order:
+`tsv_lookup` fetches exact keys and returns JSON records in request order:
 each entry carries `key`, `found` and `value` (the value fields in declared
 order, or one field when `column` selects it); misses are also listed in
 `missing_keys`. It is exact-key lookup, not search, and requests are capped
@@ -133,7 +133,7 @@ tsv_info(file: "doc/user/examples/tsv/signatures.tsv")
     "type":"list","cast":null,"namespace":null,"identifiers":null,
     "source_rows":4,"unique_keys":4,"physical_input_records":4, ...}
 
-tsv_query(file: "doc/user/examples/tsv/signatures.tsv",
+tsv_lookup(file: "doc/user/examples/tsv/signatures.tsv",
           keys: ["both", "empty", "absent"])
 => {"queries":[
       {"key":"both","found":true,"value":["","200","27","0.01","aggregate of positive and negative"]},
@@ -150,7 +150,7 @@ selected, never summed over (see
 
 ## Worked examples
 
-All commands run from the Workspace checkout root and regenerate the shown
+All commands run from the Semantics checkout root and regenerate the shown
 output exactly. The scripts default to the sibling fixture and also accept a
 table path argument.
 
@@ -249,9 +249,9 @@ ordinary scalar reads:
 **Scope limits.** This reader is for small tables. It does not promise
 universal streaming performance or full coverage of Scout's TSV semantics
 in Python. For duplicate-key merging, identifier translation, persistence,
-streaming traversal or entity integration, use the Workspace `tsv_*` tools
+streaming traversal or entity integration, use the Semantics `tsv_*` tools
 or the Ruby API. Inside Scout's Python environment, prefer the scout-rig
-pandas interface (see the `workspace-tsv` skill) over hand-written parsers.
+pandas interface (see the `semantics-tsv` skill) over hand-written parsers.
 
 ## Population checks with grouping rows
 
@@ -284,8 +284,8 @@ constituents and the total must be disjoint selections; `both` and
 
 Use `tsv_info` to inspect the interpreted structure rather than treating
 the first physical line as the column names. Its materialized key count is
-not necessarily the physical number of records. Use `tsv_query` for exact
-key lookups and `tsv_read` for normalization or selected rows.
+not necessarily the physical number of records. Use `tsv_read` for native table selection or normalization.
+Use `tsv_lookup` only for explicit JSON lookup diagnostics.
 
 There is no `tsv_write` task. For small new tables use Workspace's ordinary
 file-writing tools with the canonical representation above. For programmatic
@@ -317,7 +317,7 @@ separator. Other omitted parser parameters follow native metadata/defaults.
    Scout TSV (tab-delimited columns, pipe-delimited multi-values, `#` headers).
    Its text result can be passed to downstream TSV tasks. Callers needing a
    persisted path can request it through the harness option `return_path: true`.
-3. Use `tsv_query`, `tsv_edit`, `tsv_merge`, `tsv_attach`,
+3. Use `tsv_lookup`, `tsv_edit`, `tsv_merge`, `tsv_attach`,
    `tsv_translate`, or `tsv_sort` on prepared/canonical TSV inputs. These tasks
    intentionally do not accept parser-only delimiter and header options. If a
    source needs reinterpretation, normalize it again with `tsv_read` first:
@@ -332,12 +332,12 @@ separator. Other omitted parser parameters follow native metadata/defaults.
 | Inspect table shape | `tsv_info` | JSON summary; side-effect free |
 | Normalize or subset a source | `tsv_read` | Scout TSV text; harness can return persisted result path |
 | Save a reinterpreted or re-annotated table | `tsv_read` + `copy` | Annotated product; the source is never rewritten |
-| Fetch exact key values | `tsv_query` | JSON query records in request order |
+| Fetch exact key values | `tsv_lookup` | JSON query records in request order |
 | Replace a cell or row in a canonical table | `tsv_edit` | Live update and normalized TSV text; temporary result path via `return_path` |
 | Combine compatible keyed tables | `tsv_merge` | Merged Scout TSV text |
 | Attach right-side fields by matching fields | `tsv_attach` | Enriched Scout TSV text |
 | Translate identifiers with a mapping file | `tsv_translate` | Translated Scout TSV text |
-| Sort by key or field and page | `tsv_sort` | JSON page (or ordered keys) |
+| Sort by key or field and page | `tsv_sort` | Native TSV page (default 500 rows) |
 
 ## In-place logical editing
 

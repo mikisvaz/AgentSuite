@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # Verification helper (not part of the documented examples): runs the three
 # documented commands, extracts the fenced outputs advertised in
-# doc/user/TSV.md after each command, and diffs them.
+# doc/user/TSVFormat.md after each command, and diffs them.
 
 root = File.expand_path('../../../..', __dir__)
 commands = {
@@ -10,7 +10,7 @@ commands = {
   'python3 doc/user/examples/tsv/read_scalar_tsv.py'    => 'py_read',
 }
 
-doc = File.read(File.join(root, 'doc/user/TSV.md'))
+doc = File.read(File.join(root, 'doc/user/TSVFormat.md'))
 
 def fenced_after(doc, command)
   idx = doc.index(command)

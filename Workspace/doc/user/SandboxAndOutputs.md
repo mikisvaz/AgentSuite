@@ -71,7 +71,7 @@ Execution policy is deployment-controlled (`WORKSPACE_EXECUTION_POLICY`): `prefe
 
 `read`, `read_window`, `list_directory`, `list_directory_page`, `file_stats`, `search` and `search_details` check their supplied input path for read access. `write`, `delete` and `precise_edit` check the target for write access. `copy` checks both endpoints. A newly executed language job launches a separate process; job replay is not a fresh execution. An explicit script file for Python, Ruby or R must pass the file read check and be accessible to the child.
 
-The system patch command uses the exec runner. Patch preparation and the optional direct-write fallback run in the workflow process. `dry_run: true` previews a patch and writes nothing — including when `apply_direct` is true. The TSV tasks use Scout TSV and the workflow process's filesystem access, with task-specific checks. The shared file-tool grant list is therefore insufficient to predict the outcome of every Workspace task.
+The system patch command uses the exec runner. Patch preparation and the optional direct-write fallback run in the workflow process. `dry_run: true` previews a patch and writes nothing — including when `apply_direct` is true. Native TSV tasks belong to Semantics and use its authorization scope; see the [TSV tools](../../../Semantics/doc/user/TSV.md). The shared file-tool grant list is insufficient to predict the outcome of every execution task.
 
 ## Execution results and files
 

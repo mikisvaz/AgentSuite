@@ -2,9 +2,9 @@ Suite of sandboxed tools to work with the filesystem and execute scripts
 
 See the [operational contract](doc/user/OperationalContract.md) for preferred interfaces, defaults and compatibility details.
 
-Use Workspace to inspect project files, edit text, execute scripts, and work with Scout TSV tables. For a first call, run `sandbox_paths` with no inputs to see the workflow root, grants from Scout-AI, and the planned bwrap mounts. A directory granted outside the checkout can be a valid input or output.
+Use Workspace to inspect project files, edit text and execute scripts. For a first call, run `sandbox_paths` with no inputs to see the workflow root, grants from Scout-AI, and the planned bwrap mounts. A directory granted outside the checkout can be a valid input or output.
 
-Start with the [agent introduction](doc/user/README.md). For path access and job results, see [Sandbox and outputs](doc/user/SandboxAndOutputs.md). For table preparation and row shapes, see [Working with TSV files](doc/user/TSV.md).
+Start with the [agent introduction](doc/user/README.md). For path access and job results, see [Sandbox and outputs](doc/user/SandboxAndOutputs.md). For table preparation and row shapes, see [Working with TSV files](../Semantics/doc/user/TSVFormat.md).
 
 ## Tabular artifacts
 
@@ -12,13 +12,12 @@ Scout TSVs are keyed tables: the first column is the key, the remaining columns
 are fields, and the column-name line starts with `#`, optionally preceded by a
 line starting with `#:` containing metadata. Multi-valued fields use `|` as the
 default sub-value separator. When producing TSV artifacts for Scout, use its
-native format rather than an unmodified CSV/TSV export. The `workspace-tsv`
-skill describes creation, interpretation and manipulation of these files.
-Executed examples and fixtures live under `doc/user/examples/tsv/`.
+native format rather than an unmodified CSV/TSV export. Native TSV operations and the `semantics-tsv` skill belong to Semantics.
+See [Semantics TSV tools](../Semantics/doc/user/TSV.md) for their contracts.
 
 The `python` tool adds the `scout` python library to the `PYTHONPATH`. This
 library, defined in `scout-rig`, has some useful helpers to read and write TSV
-files in python, among other things. The skill `workspace-tsv` contains details
+files in python, among other things. The skill `semantics-tsv` contains details
 on loading TSV files from python.
 
 Reading: 
@@ -151,51 +150,8 @@ Return the current time as a string with its UTC offset.
 
 Takes no inputs and uses the workflow process's local time zone.
 
-## tsv_info
-Report the interpreted TSV schema, materialized key counts and candidate entity fields as JSON.
+## Native TSV operations
 
-Use `schema_only: true` for cheap native TSV schema inspection (header and first record, no data materialization). Full inspection reports physical input record count, materialized key count and a bounded row-width profile. Gzip and other native-supported compressed inputs are inspected through `Open.open`; CSV records are counted with the CSV parser. `declared_type`, `source_type`, `physical_value_fields` and `fields` distinguish the declaration, effective interpretation and result. `schema_ambiguity` flags an unintended scalar projection. Inspection never writes the source. Use `registered_formats: true` only for the full entity-format registry.
-```json
-{"file": "results/counts.tsv"}
-```
-
-
-## tsv_read
-Parse a TSV or CSV source and return normalized Scout TSV text.
-
-Use the native TSV value types: `single` (one scalar per key), `list` (one scalar per field), `flat` (a collection without stable field boundaries), `double` (a collection per field). Omit type options to follow source metadata/native defaults. **`source_type` overrides physical interpretation; `type` converts the result.** For a wrongly declared `single` source with several physical columns, use `source_type: "list"`. `type: "list"` alone performs native conversion and cannot recover discarded fields. Select exactly one field when materializing `single` over multiple fields. Supply `unmarked_header: true` for ordinary unmarked TSV headers, `sep: ","` for CSV. Native `#:` options are separated by `#`, not spaces (`#: :type=:list#:cast=:to_f`); invalid types raise. Space within a metadata value is allowed. Output annotations change the product only. Canonical TSV cannot represent a literal pipe inside a multivalued element, or tabs/newlines inside cells; incompatible transformations are refused rather than silently serialized differently.
-
-Read-and-save: obtain the persisted normalized TSV with `return_path: true`, then `copy` to a project path. The original source remains unchanged. See [the TSV contract](doc/user/TSV.md) for examples and the migration from the old type override.
-```json
-{"file":"counts.tsv","source_type":"list","namespace":"Hsa/feb2014","return_path":true}
-```
-
-## tsv_query
-Fetch exact keys and return JSON records in request order.
-
-Each entry in `queries` contains `key`, `found` and `value`. Misses also appear in `missing_keys`. Use `column` for one value field, the exact key-field label, or the reserved alias `key`; prefix `@` for a value field literally named `key`. Use the same `source_type`, `type`, field and cast semantics as `tsv_read`. Supply at most one of `field` and `column`. Requests are capped at 5000 keys; use `tsv_read` to normalize CSV or noncanonical sources first.
-
-## tsv_edit
-Update one existing TSV row in place and return the resulting table as TSV text.
-
-Supply `field` and `value` for a cell, or `row` as a JSON replacement in the existing type. This is a live logical edit of a canonical uncompressed TSV, not an interpretation or metadata repair. `type` is an optional assertion of the existing type. Ambiguous scalar schemas, duplicate/collapsed records, blank or ragged rectangular records, symlinks, hardlinks and nonwritable targets are refused before replacement. Literal pipes are allowed in scalar `single`/`list` cells; multivalued JSON elements cannot contain pipes. Formatting may change through native serialization. Normalize first with `tsv_read` if needed. `export_exec` re-applies the mutation on each call; `return_path` yields a temporary result file, not a persisted job.
-
-## tsv_merge
-Merge two compatible tables and return the combined TSV text.
-
-The key field, value fields, type and annotation metadata must agree. The default `replace` strategy keeps the right row on a key collision. Use `zip` for index-wise merging of double tables.
-
-## tsv_attach
-Join right-side fields to matching source rows and return the enriched TSV text.
-
-Supply `match_key` and `other_key` for exact matching. By default the task selects right-side value fields other than the match field. Repeated right-side match values, conflicting field names and flat tables are rejected.
-
-## tsv_translate
-Translate a key or value field through an identifier mapping and return the translated TSV text.
-
-Supply the source `field`, the mapping TSV as `identifiers` and its destination field as `target_format`. Inspect the output keys when the mapping is incomplete.
-
-## tsv_sort
-Sort a table by key or field and return one page as a JSON object.
-
-Choose `page` (starting at 1) and `page_size`; omitted size uses a bounded default of 500 rows and the page is never silently truncated — pass an explicit size to get everything. Sort by the key-field label, the alias `key`, or a value field name (prefix `@` for a field literally named `key`). Use `just_keys` for an ordered key array or read the canonical text in `tsv`. A numeric `cast` applies to value-field sorts. Flat tables support key sorting only.
+Native table inspection and manipulation are provided exclusively by
+[Semantics](../Semantics/doc/user/TSV.md). Register those tasks explicitly
+when a Workspace-based agent also needs native Scout tables.

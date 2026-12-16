@@ -1,6 +1,6 @@
 ---
-name: workspace-tsv
-description: "Read, create, inspect, normalize and manipulate Scout TSV files, including computational results, evidence tables, identifier mappings and TSV/CSV inputs. Use when writing a new .tsv artifact, exporting a dataframe for Scout, reading # or #: headers, handling keyed rows or pipe-separated values, or using Workspace tsv_* tools (info, read, query, edit, merge, attach, translate, sort)."
+name: semantics-tsv
+description: "Read, create, inspect, normalize and manipulate Scout TSV files, including computational results, evidence tables, identifier mappings and TSV/CSV inputs. Use when writing a new .tsv artifact, exporting a dataframe for Scout, reading # or #: headers, handling keyed rows or pipe-separated values, or using Semantics tsv_* tools (info, read, lookup, edit, merge, attach, translate, sort)."
 ---
 
 # Working with Scout TSVs
@@ -26,7 +26,7 @@ existing tables. Use actual tabs, not the literal characters `\\t`.
 Separate metadata options with `#`, not spaces:
 `#: :type=:single#:cast=:to_f`. Spaces within values are valid, e.g.
 `#: :namespace=My Scientific Project#:type=:list`. Invalid native types
-raise an exception; Workspace never rewrites the header to repair it.
+raise an exception; Semantics never rewrites the header to repair it.
 
 | Type | Shape of value for one key |
 |---|---|
@@ -75,7 +75,7 @@ that materialization — select one field or use `source_type: "list"` to reinte
 - For a newly written or unfamiliar table whose interpretation matters,
   inspect it with `tsv_info` using the intended consumer's parsing options
   (defaults for canonical output). Check the key field, fields, type and
-  materialized key count. Use `tsv_query` for representative values.
+  materialized key count. Use `tsv_lookup` for representative values.
 - Grouping or total rows (e.g. a `both` row totaling `positive` and
   `negative` constituents) must be selected, never summed over: the total
   already contains its constituents, so a row sum double-counts. Read one
@@ -89,7 +89,7 @@ that materialization — select one field or use `source_type: "list"` to reinte
 Runnable copies live in `doc/user/examples/tsv/` with fixtures
 (`signatures.tsv`: `#:` metadata, named fields, trailing blanks, missing
 vs zero, a `both` grouping row; `targets.tsv`: `:double` multivalued
-fields and a duplicate key). Run from the Workspace checkout root:
+fields and a duplicate key). Run from the Semantics checkout root:
 
     ruby doc/user/examples/tsv/read_named_fields.rb
     # native API: load by declared type, named-field access, missing != zero
@@ -102,17 +102,17 @@ fields and a duplicate key). Run from the Workspace checkout root:
     # plain scalar read outside Scout: marked header, key identity,
     # trailing blanks, multivalued fields, duplicate keys, casts
 
-Each command regenerates the output shown in `doc/user/TSV.md`. The
+Each command regenerates the output shown in `doc/user/TSVFormat.md`. The
 Python example is scoped to small tables: it does not promise universal
 streaming performance or full Scout TSV semantics in Python. For
 duplicate-key merging, identifier translation, persistence, streaming
-traversal or entity integration use the Workspace `tsv_*` tools or the
+traversal or entity integration use the Semantics `tsv_*` tools or the
 Ruby API; inside Scout's Python environment prefer the scout-rig pandas
 interface below over hand-written parsers.
 
-## Workspace operations
+## Semantics operations
 
-`tsv_info`, `tsv_read` and `tsv_query` use native Scout interpretation.
+`tsv_info`, `tsv_read` and `tsv_lookup` use native Scout interpretation.
 `source_type` overrides physical source parsing; `type` converts the result.
 Omit both for source metadata/native defaults. A wrongly declared `single`
 with several physical fields needs `source_type: "list"`, not merely
@@ -129,7 +129,7 @@ sub-values: use an explicit transformation instead of silently losing data.
 |---|---|
 | Inspect interpreted shape and counts | `tsv_info` |
 | Normalize, project or select records | `tsv_read` |
-| Fetch exact keys in request order | `tsv_query` |
+| Fetch exact keys in request order | `tsv_lookup` |
 | Replace a cell or row | `tsv_edit` |
 | Save a reinterpreted or re-annotated table | `tsv_read` + `copy` (read-and-save) |
 | Combine compatible keyed tables | `tsv_merge` |
@@ -137,12 +137,12 @@ sub-values: use an explicit transformation instead of silently losing data.
 | Translate identifiers with a mapping file | `tsv_translate` |
 | Sort by key or field and page | `tsv_sort` |
 
-`tsv_query` is exact-key lookup, not search. A missing key is reported
+Use `tsv_read(keys: ..., fields: ...)` to produce a reusable subset. `tsv_lookup` returns JSON, not TSV; it is exact-key lookup, not search. A missing key is reported
 explicitly; the request limit is 5000 keys. Use `@key` for a value field
 literally named `key`. Named-field operations are not supported on `flat`
 rows where field boundaries are absent.
 
-`tsv_sort` defaults to a page of 500 rows. Its value-field ordering uses
+`tsv_sort` returns a native TSV page, defaulting to 500 rows. Use `tsv_info` to establish the total key count and pass an explicit size for the whole table. Its value-field ordering uses
 the first value of a multi-valued field. Supply numeric `cast` when needed
 and appropriate for the data.
 
@@ -268,18 +268,18 @@ A pandas DataFrame is not equivalent to a native Scout TSV object. In particular
 - Metadata is not automatically transferred from an input TSV to an output DataFrame or TSV. Retain applicable metadata explicitly, and reconsider it when transformations change the table's meaning.
 - Scout's native TSV format is not quoted CSV. Avoid embedded tabs, newlines and values requiring CSV quoting.
 
-For operations that depend on native Scout type conversion, duplicate-key merging, multi-valued field semantics or identifier translation, use Workspace's native TSV tools or ScoutCoder's workflow-aware interfaces.
+For operations that depend on native Scout type conversion, duplicate-key merging, multi-valued field semantics or identifier translation, use Semantics' native TSV tools or ScoutCoder's workflow-aware interfaces.
 
-When the interpretation of a generated table matters, `tsv_info` and `tsv_query` can verify its key field, value fields, type and representative values through the native Scout parser.
+When the interpretation of a generated table matters, `tsv_info` and `tsv_lookup` can verify its key field, value fields, type and representative values through the native Scout parser.
 
 ## References
 
-- `Workspace/doc/user/TSV.md` — task-specific options, interpretation, result
+- `Semantics/doc/user/TSVFormat.md` — task-specific options, interpretation, result
   shapes and mutation semantics.
-- `Workspace/doc/user/examples/tsv/` — executed examples with fixtures;
-  each documented command regenerates the output in `TSV.md`.
+- `Semantics/doc/user/examples/tsv/` — executed examples with fixtures;
+  each documented command regenerates the output in `TSVFormat.md`.
 - scout-gear `doc/user/ProcessingTabularData.md` — Scout TSV format, types,
   Ruby API, serialization, traversal and joins.
-- `Workspace/README.md` — task reference.
+- `Semantics/doc/user/TSV.md` — task reference.
 - The Python interfaces are documented in scout-rig's `python/README.md` and
   implemented in `python/scout/__init__.py`.
