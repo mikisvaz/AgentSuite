@@ -3,6 +3,7 @@ require 'scout'
 require 'tmpdir'
 require 'fileutils'
 require 'stringio'
+require 'securerandom'
 
 # Scout resolves job paths from Workflow.directory, shared with every other
 # process on the host.  Two runs that hand a task the same non-default inputs
@@ -54,6 +55,10 @@ class TestSemanticsTSV < Test::Unit::TestCase
   end
 
   def read_job(name, file, **inputs)
+    # Direct .run calls on mutation tasks are validation probes, not live
+    # exports. Give each a fresh job name so a prior test cannot supply its
+    # result, exception or pathname. Live behavior is tested via the dispatcher.
+    return Semantics.job(name, "edit-#{SecureRandom.hex(8)}", inputs.merge(file: file)) if name == :tsv_edit
     job(name, file: file, **inputs)
   end
 
@@ -108,8 +113,8 @@ class TestSemanticsTSV < Test::Unit::TestCase
     tool = LLM.task_tool_definition(Semantics, :tsv_read)
     assert_include tool[:parameters][:properties].keys.map(&:to_sym), :return_path
     assert_equal 'boolean', tool[:parameters][:properties][:return_path][:type].to_s
-    assert_match /return the path/, tool[:parameters][:properties][:return_path][:description].to_s,
-                 'the tool surface must document the harness option'
+    assert_match(/result file location/i, tool[:parameters][:properties][:return_path][:description].to_s)
+    assert_include tool[:parameters][:properties].keys.map(&:to_sym), :save_as
   end
 
   def test_harness_option_is_extracted_not_an_input_on_persistent_result_workflow_task
@@ -196,7 +201,8 @@ class TestSemanticsTSV < Test::Unit::TestCase
       info = read_job(:tsv_info, link).run
       assert_equal 1, info[:unique_keys], 'reads resolve a symlink inside the granted root'
 
-      assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '7').run }
+      error = assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '7').run }
+      assert_match(/non-symlink/, error.message)
       assert_equal before, File.binread(target), 'no mutation path accepts a symlink'
     end
   end
@@ -332,14 +338,23 @@ class TestSemanticsTSV < Test::Unit::TestCase
     # path: it resolves against the workflow root.
     assert_equal File.realpath(ROOT), Semantics::Collections.root,
                  'relative fixture paths resolve against the checkout root; run the suite from there'
-    path = LLM.call_workflow(Semantics, :tsv_read,
-      {'file' => File.join(@fixtures.delete_prefix(ROOT + '/'), 'navigation.tsv'), 'type' => 'list',
-       'namespace' => 'fit/navigation-check-ledger', 'return_path' => true}).to_s
-    assert(File.file?(path))
-    table = TSV.open(path, persist: false)
-    assert_equal :list, table.type
-    assert_equal 'fit/navigation-check-ledger', table.namespace
-    assert_equal %w[Speed Heading Status Checkpoint Note Crew], table.fields
+    # Exercise a relative source with both a potentially reusable job and an
+    # independent job, then verify repeated return_path calls for each.
+    %w[fit/navigation-check-ledger fit/navigation-relative-ledger].each do |namespace|
+      args = {'file' => File.join(File.basename(@fixtures), 'navigation.tsv'), 'type' => 'list',
+              'namespace' => namespace, 'return_path' => true}
+      result = LLM.call_workflow(Semantics, :tsv_read, args)
+      assert_kind_of String, result, result.inspect
+      path = result.to_s
+      assert(File.file?(path), "return_path did not materialize #{path.inspect}")
+      again = LLM.call_workflow(Semantics, :tsv_read, args)
+      assert_equal path, again.to_s, again.inspect
+      assert(File.file?(again.to_s))
+      table = TSV.open(path, persist: false)
+      assert_equal :list, table.type
+      assert_equal namespace, table.namespace
+      assert_equal %w[Speed Heading Status Checkpoint Note Crew], table.fields
+    end
   end
 
   def test_wrongly_declared_single_read_as_list_is_lossless
@@ -443,6 +458,7 @@ class TestSemanticsTSV < Test::Unit::TestCase
     # surface, and the dispatcher refuses to build a job for it.
     refute_includes Semantics.tasks.keys.map(&:to_sym), :tsv_set_metadata
     assert_raise(TaskNotFound) { Semantics.job(:tsv_set_metadata, nil, {}) }
+    assert_raise(TaskNotFound) { Semantics.task_info(:tsv_set_metadata) }
     assert_raise(TaskNotFound) { LLM.call_workflow(Semantics, :tsv_set_metadata, {file: File.join(@fixtures.delete_prefix(ROOT + '/'), 'navigation.tsv')}) }
   end
 
@@ -500,7 +516,8 @@ class TestSemanticsTSV < Test::Unit::TestCase
   end
 
   def test_prepared_tsv_is_consumed_by_query_using_canonical_defaults
-    with_tsv("ID,Score\nA,12|13\n", 'source.csv') do |csv, dir|
+    # CSV cells are scalar; repeated records provide native multiplicity.
+    with_tsv("ID,Score\nA,12\nA,13\n", 'source.csv') do |csv, dir|
       prepared = read_job(:tsv_read, csv, type: 'double', sep: ',', header_hash: '').run
       canonical = File.join(dir, 'prepared.tsv')
       File.write(canonical, prepared)
@@ -508,6 +525,11 @@ class TestSemanticsTSV < Test::Unit::TestCase
       assert_equal 'ID', result[:key_field]
       assert_equal %w[Score], result[:fields]
       assert_equal [['12', '13']], result[:queries].first[:value]
+    end
+    with_tsv("ID,Score\nA,12|13\n", 'source.csv') do |csv, _|
+      error = dispatcher_result(:tsv_read, file: csv, type: 'double', sep: ',')
+      assert_kind_of ParameterException, error
+      assert_match(/inner separator/, error.message)
     end
   end
 
@@ -672,7 +694,8 @@ class TestSemanticsTSV < Test::Unit::TestCase
       link = File.join(dir, 'source-link.tsv')
       File.symlink(target, link)
       before = File.binread(target)
-      assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '13').run }
+      error = assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '13').run }
+      assert_match(/non-symlink/, error.message)
       assert_equal before, File.binread(target)
     end
   end
@@ -683,7 +706,8 @@ class TestSemanticsTSV < Test::Unit::TestCase
       # through a symlink source, which is rejected consistently even when tests run as root.
       link = File.join(dir, 'source-link.tsv')
       File.symlink(file, link)
-      assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '13').run }
+      error = assert_raise(ParameterException) { read_job(:tsv_edit, link, key: 'A', field: 'Score', value: '13').run }
+      assert_match(/non-symlink/, error.message)
     end
   end
 
@@ -855,8 +879,17 @@ class TestSemanticsTSV < Test::Unit::TestCase
       assert_equal table['A'], sorted['A']
       assert_equal 'study', sorted.namespace
       saved = File.join(dir, 'sorted.tsv')
-      LLM.call_workflow(Semantics, :tsv_sort, {file: subset, column: 'Score', cast: 'to_f', direction: 'descending', save_as: saved})
+      args = {file: subset, column: 'Score', cast: 'to_f', direction: 'descending'}
+      denied = LLM.call_workflow(Semantics, :tsv_sort, args.merge(save_as: saved))
+      assert_kind_of ParameterException, denied
+      assert_match(/project-relative filename/, denied.message)
+      refute File.exist?(saved)
+      published = LLM.call_workflow(Semantics, :tsv_sort,
+        args.merge(save_as: File.join(File.basename(dir), 'sorted.tsv'), return_path: true))
+      assert_kind_of String, published, published.inspect
+      assert_equal File.expand_path(saved), File.expand_path(published.to_s)
       assert_equal File.binread(sort_path), File.binread(saved)
+      assert_equal File.binread(sort_path + '.info'), File.binread(saved + '.info')
       reopened = dispatcher_result(:tsv_read, file: saved, keys: ['A']).to_s
       assert_equal ['A'], TSV.open(reopened, persist: false).keys
     end
@@ -1060,12 +1093,21 @@ class TestSemanticsTSV < Test::Unit::TestCase
 
   def test_native_declared_defaults_are_not_shadowed
     with_tsv("#: :type=:double#:sep2=;#:merge=false\n#ID\tScore\nA\t1;2\nA\t3;4\n") do |file, _|
+      assert_equal [%w[3 4]], TSV.open(file, persist: false)['A']
       q = read_job(:tsv_lookup, file, keys: ['A']).run
       assert_equal [%w[3 4]], q[:queries].first[:value]
       path = dispatcher_result(:tsv_read, file: file).to_s
       assert_equal [%w[3 4]], TSV.open(path, persist: false)['A']
       q = read_job(:tsv_lookup, file, keys: ['A'], merge: 'true').run
       assert_equal [%w[1 2 3 4]], q[:queries].first[:value]
+      q = read_job(:tsv_lookup, file, keys: ['A'], merge: 'false').run
+      assert_equal [%w[3 4]], q[:queries].first[:value]
+    end
+    with_tsv("#: :type=:double#:sep2=;#:merge=true\n#ID\tScore\nA\t1;2\nA\t3;4\n") do |file, _|
+      assert_equal [%w[1 2 3 4]], TSV.open(file, persist: false)['A']
+      assert_equal [%w[3 4]], TSV.open(file, persist: false, merge: false)['A']
+      q = read_job(:tsv_lookup, file, keys: ['A'], merge: 'false').run
+      assert_equal [%w[3 4]], q[:queries].first[:value]
     end
   end
 
@@ -1144,6 +1186,27 @@ class TestSemanticsTSV < Test::Unit::TestCase
   # an ordinary external operation restores the source bytes must re-apply
   # the write, not replay a done job from the job store.
   # ------------------------------------------------------------------
+
+  def test_exported_edit_binds_current_path_and_rejects_symlink_alias
+    bytes = "#: :type=:single\n#ID\tScore\nLIVE\t12\n"
+    with_tsv(bytes) do |a, dir|
+      b = File.join(dir, 'second.tsv')
+      target = File.join(dir, 'target.tsv')
+      link = File.join(dir, 'link.tsv')
+      [b, target].each { |p| File.binwrite(p, bytes) }
+      File.symlink(target, link)
+      args = {key: 'LIVE', field: 'Score', value: '13'}
+      assert_kind_of String, LLM.call_workflow(Semantics, :tsv_edit, args.merge(file: a))
+      assert_equal bytes, File.binread(b)
+      assert_kind_of String, LLM.call_workflow(Semantics, :tsv_edit, args.merge(file: b))
+      assert_equal '13', TSV.open(a, persist: false)['LIVE']
+      assert_equal '13', TSV.open(b, persist: false)['LIVE']
+      error = LLM.call_workflow(Semantics, :tsv_edit, args.merge(file: link))
+      assert_kind_of ParameterException, error
+      assert_match(/non-symlink/, error.message)
+      assert_equal bytes, File.binread(target)
+    end
+  end
 
   def test_exported_edit_rerun_after_external_revert_reapplies_the_write
     with_tsv("#: :type=:single\n#Gene\tScore\nTP53\t2.4\nMYC\t-1.8\n") do |file, _dir|

@@ -1,0 +1,42 @@
+Priest=/$PWD filter="*.rb *.rake Rakefile *.rdoc *.R *.sh *.js *.haml *.sass *.txt *.conf *.slim *.haml" {
+ start_chat
+ workflow.rb
+ lib=lib {
+  Priest=Priest{
+   chat.rb
+   chat_file.rb
+  }
+ }
+ share=share filter="*"{
+ }
+ data=data filter="*"{
+ }
+ test=test {
+  test_helper.rb
+ }
+ chats=chats{
+  belief.test
+  belief.extract
+
+  develop
+
+ }
+ scenario=scenario{
+  broncano=broncano{
+   doc=doc{
+    conversation.md
+    spec.description.md
+    spec.md
+    beliefs.md
+   }
+   Agent=Agent{
+    MainAgent=MainAgent{
+     start_chat
+    }
+   }
+   main.chat
+  }
+ }
+ README.md
+ LICENSE
+}
