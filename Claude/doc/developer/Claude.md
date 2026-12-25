@@ -21,6 +21,19 @@ file.
   `LLM.print(chat)` — piped to stdin (`CMD.cmd ..., in: prompt, no_fail:
   true, stderr: stderr_file, pipe: true`).
 
+The invocation first resolves the normal chat options via
+`AgentWorkflow#options`, which consumes endpoint/model directives rather
+than passing them to the CLI prompt. `Claude.endpoint_environment`
+(`lib/claude/endpoint.rb`) reads the selected endpoint YAML, applies the
+normal Scout configuration and optional endpoint-scoped Claude transport
+settings (see the [README](../../README.md)), and constructs a child-only
+environment. The normal Scout URL is used for URL-scoped key/model config
+lookup, even when Claude's transport URL differs. With no endpoint it
+returns an empty environment override. The `CMD.cmd(env: ...)` API passes
+these values directly to `Open3.popen3`; `nil` removes an inherited variable.
+No credential is put into the command argv or global `ENV`. Event processing
+and token attribution are unchanged.
+
 ## Event model (streaming pass)
 
 The pass reads one JSON event per line and dispatches on `event["type"]`:

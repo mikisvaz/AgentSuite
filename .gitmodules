@@ -13,3 +13,6 @@
 [submodule "ChatAnalyst"]
 	path = ChatAnalyst
 	url = git@github.com:Rbbt-Workflows/ChatAnalyst.git
+[submodule "FitAgent"]
+	path = FitAgent
+	url = git@github.com:Rbbt-Workflows/FitAgent.git

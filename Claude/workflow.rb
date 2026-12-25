@@ -1,4 +1,5 @@
 require 'scout-ai'
+require_relative 'lib/claude/endpoint'
 
 Misc.add_libdir if __FILE__ == $PROGRAM_NAME
 
@@ -28,9 +29,14 @@ module Claude
       "--dangerously-skip-permissions"
     ]
 
+    # AgentWorkflow#options consumes the option messages (including the
+    # sticky endpoint/model supplied by the normal agent CLI). Resolve them
+    # before printing the prompt, so they are not instructions to Claude.
+    child_env = Claude.endpoint_environment(options)
     prompt = LLM.print(chat)
     io = CMD.cmd(
       cmd,
+      env: child_env,
       in: prompt,
       no_fail: true,
       stderr: stderr_file,
